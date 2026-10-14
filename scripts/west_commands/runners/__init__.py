@@ -55,6 +55,7 @@ _names = [
     'native',
     'nrfjprog',
     'nrfutil',
+    'nrfutil_ironside_te',
     'nsim',
     'nxp_s32dbg',
     'openfpgaloader',
