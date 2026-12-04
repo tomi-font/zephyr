@@ -209,6 +209,54 @@ static void quic_stream_limit_give_back(struct quic_endpoint *ep, bool is_bidi)
 	}
 }
 
+/* A frame that only the sending part of a stream sends, for a stream that is
+ * send-only for us, is a connection error of type STREAM_STATE_ERROR
+ * (RFC 9000 ch. 19.4, 19.8 and 19.13).
+ */
+static int quic_check_not_send_only(struct quic_endpoint *ep, uint64_t stream_id,
+				    const char *frame_name)
+{
+	if (!quic_stream_id_is_send_only(ep, stream_id)) {
+		return 0;
+	}
+
+	NET_DBG("[EP:%p/%d] %s for send-only stream %" PRIu64,
+		ep, quic_get_by_ep(ep), frame_name, stream_id);
+	quic_endpoint_send_connection_close(ep, QUIC_ERROR_STREAM_STATE_ERROR,
+					    "frame for a send-only stream");
+
+	return -EPROTO;
+}
+
+/* A frame for a stream of the peer with an ID beyond the stream limit we
+ * advertised is a connection error of type STREAM_LIMIT_ERROR (RFC 9000
+ * ch. 4.6). The limit only grows, so no stream with such an ID can exist,
+ * and the check needs no lookup.
+ */
+static int quic_check_stream_limit(struct quic_endpoint *ep, uint64_t stream_id,
+				   const char *frame_name)
+{
+	bool is_bidi = (stream_id & 2U) == 0U;
+	uint64_t limit;
+
+	/* Our own streams count against the limit of the peer */
+	if (((stream_id & 1U) != 0U) == ep->is_server) {
+		return 0;
+	}
+
+	limit = is_bidi ? ep->rx_sl.max_bidi : ep->rx_sl.max_uni;
+	if ((stream_id >> 2) < limit) {
+		return 0;
+	}
+
+	NET_DBG("[EP:%p/%d] %s for stream %" PRIu64 " beyond our %s limit %" PRIu64,
+		ep, quic_get_by_ep(ep), frame_name, stream_id, is_bidi ? "bidi" : "uni", limit);
+	quic_endpoint_send_connection_close(ep, QUIC_ERROR_STREAM_LIMIT_ERROR,
+					    "stream limit exceeded");
+
+	return -EPROTO;
+}
+
 /*
  * Handle STREAM frame (frame types 0x08 - 0x0f)
  *
@@ -335,6 +383,11 @@ static int handle_stream_frame(struct quic_endpoint *ep,
 	NET_DBG("[EP:%p/%d] STREAM frame: id=%" PRIu64 ", offset=%" PRIu64
 		", len=%" PRIu64 ", fin=%d",
 		ep, quic_get_by_ep(ep), stream_id, offset, data_len, is_fin);
+
+	ret = quic_check_not_send_only(ep, stream_id, "STREAM");
+	if (ret < 0) {
+		return ret;
+	}
 
 	/* Find the connection context for the accepting endpoint */
 	conn = quic_find_context(ep);
@@ -547,6 +600,16 @@ static int handle_reset_stream_frame(struct quic_endpoint *ep,
 		", final_size=%" PRIu64,
 		ep, quic_get_by_ep(ep), stream_id, error_code, final_size);
 
+	ret = quic_check_not_send_only(ep, stream_id, "RESET_STREAM");
+	if (ret < 0) {
+		return ret;
+	}
+
+	ret = quic_check_stream_limit(ep, stream_id, "RESET_STREAM");
+	if (ret < 0) {
+		return ret;
+	}
+
 	/*
 	 * Wake any thread blocked in quic_stream_recv() so it gets
 	 * -ECONNRESET rather than blocking forever. Also mark the stream's
@@ -700,11 +763,16 @@ static int handle_stop_sending_frame(struct quic_endpoint *ep,
 		return -EPROTO;
 	}
 
+	ret = quic_check_stream_limit(ep, stream_id, "STOP_SENDING");
+	if (ret < 0) {
+		return ret;
+	}
+
 	/*
 	 * RFC 9000 ch. 3.5: a sender that receives STOP_SENDING MUST respond
 	 * with either RESET_STREAM or a stream FIN. Send RESET_STREAM to
-	 * immediately release our TX side, then wake the stream so the HTTP
-	 * layer can call zsock_close() and free the slot.
+	 * immediately release our TX side, then wake a sender that waits on
+	 * the stream, whose next send fails.
 	 *
 	 * Re-use the peer's error code so the HTTP layer (and any logging)
 	 * can see why the stream was reset.
@@ -778,18 +846,15 @@ static int handle_stop_sending_frame(struct quic_endpoint *ep,
 		/* Send RESET_STREAM, our TX side is being abandoned */
 		quic_send_reset_stream(ep, stream_id, error_code, final_size);
 
-		/*
-		 * Wake any thread blocked in zsock_recv() or waiting on
-		 * POLLIN so the HTTP layer sees the stream is done and calls
-		 * zsock_close().  Reuse the fin_received flag so
-		 * quic_stream_recv() returns 0 (EOF) rather than blocking.
+		/* Only the sending part is stopped, the peer may go on
+		 * sending (RFC 9000 ch. 3.5), so the receiving part is left
+		 * alone. A sender that waits for room is woken up: its next
+		 * send fails.
 		 */
-		stream->rx_buf.fin_received = true;
-		k_poll_signal_raise(&stream->recv.signal, 0);
-		k_condvar_signal(&stream->cond.recv);
+		k_poll_signal_raise(&stream->send.signal, 0);
 
 		NET_DBG("[ST:%p/%d] STOP_SENDING: sent RESET_STREAM and woke "
-			"stream %" PRIu64,
+			"the sender of stream %" PRIu64,
 			stream, quic_get_by_stream(stream), stream_id);
 	}
 
@@ -904,8 +969,45 @@ static int handle_max_stream_data_frame(struct quic_endpoint *ep,
 
 	pos += ret;
 
+	/* RFC 9000 ch. 19.10: a unidirectional stream opened by the peer is
+	 * receive-only for us, there is nothing we could send on it. The
+	 * frame is a connection error of type STREAM_STATE_ERROR.
+	 */
+	if (quic_stream_id_is_receive_only(ep, stream_id)) {
+		NET_DBG("[EP:%p/%d] MAX_STREAM_DATA for receive-only stream %" PRIu64,
+			ep, quic_get_by_ep(ep), stream_id);
+		quic_endpoint_send_connection_close(ep, QUIC_ERROR_STREAM_STATE_ERROR,
+						    "MAX_STREAM_DATA for a receive-only stream");
+		return -EPROTO;
+	}
+
+	ret = quic_check_stream_limit(ep, stream_id, "MAX_STREAM_DATA");
+	if (ret < 0) {
+		return ret;
+	}
+
 	/* Find the stream and update its TX flow control */
 	stream = quic_find_stream_by_id(ep, stream_id);
+	if (stream == NULL && ((stream_id & 1U) != 0U) == ep->is_server) {
+		struct quic_context *conn = quic_find_context(ep);
+
+		/* RFC 9000 ch. 19.10: a MAX_STREAM_DATA for a stream of ours
+		 * that was never created is a connection error of type
+		 * STREAM_STATE_ERROR. A stream that is not found can also be
+		 * one that is closed already, which is fine, so only an ID
+		 * past everything opened so far is taken as never created.
+		 */
+		if (conn != NULL && (stream_id >> 2) >= *quic_stream_id_counter(conn, stream_id)) {
+			NET_DBG("[EP:%p/%d] MAX_STREAM_DATA for stream %" PRIu64
+				" that was never opened",
+				ep, quic_get_by_ep(ep), stream_id);
+			quic_endpoint_send_connection_close(
+				ep, QUIC_ERROR_STREAM_STATE_ERROR,
+				"MAX_STREAM_DATA for a stream that was never opened");
+			return -EPROTO;
+		}
+	}
+
 	if (stream != NULL) {
 		if (max_stream_data > stream->remote_max_data) {
 			NET_DBG("[EP:%p/%d] MAX_STREAM_DATA: stream=%" PRIu64
@@ -1155,6 +1257,16 @@ static int handle_stream_data_blocked_frame(struct quic_endpoint *ep,
 
 	NET_DBG("[EP:%p/%d] STREAM_DATA_BLOCKED: stream=%" PRIu64 ", limit=%" PRIu64,
 		ep, quic_get_by_ep(ep), stream_id, max_stream_data);
+
+	ret = quic_check_not_send_only(ep, stream_id, "STREAM_DATA_BLOCKED");
+	if (ret < 0) {
+		return ret;
+	}
+
+	ret = quic_check_stream_limit(ep, stream_id, "STREAM_DATA_BLOCKED");
+	if (ret < 0) {
+		return ret;
+	}
 
 	/* Find the stream and send MAX_STREAM_DATA */
 	stream = quic_find_stream_by_id(ep, stream_id);
@@ -2124,29 +2236,14 @@ static int quic_send_ack(struct quic_endpoint *ep,
 			 uint64_t largest_pn)
 {
 	uint8_t frame[32];
-	size_t pos = 0;
-	int n;
+	int len;
 
-	/* ACK frame type */
-	frame[pos++] = QUIC_FRAME_TYPE_ACK;
-
-	/* Largest Acknowledged */
-	n = quic_put_varint(&frame[pos], sizeof(frame) - pos, largest_pn);
-	if (n <= 0) {
-		return n < 0 ? n : -EINVAL;
+	len = quic_put_ack_frame(frame, sizeof(frame), largest_pn);
+	if (len < 0) {
+		return len;
 	}
-	pos += n;
 
-	/* ACK Delay (0 for now) */
-	frame[pos++] = 0;
-
-	/* ACK Range Count (0 = just one contiguous range) */
-	frame[pos++] = 0;
-
-	/* First ACK Range (acknowledging just this packet) */
-	frame[pos++] = 0;
-
-	return quic_send_packet(ep, level, frame, pos);
+	return quic_send_packet(ep, level, frame, len);
 }
 
 /*
@@ -2505,12 +2602,12 @@ close:
 
 	/* Connection closed by peer. Notify streams and release endpoint */
 	quic_endpoint_notify_streams_closed(ep);
-	quic_endpoint_unref(ep);
+	quic_endpoint_drop_list_ref(ep);
 	return ret;
 
 fail:
 	QUIC_EP_STAT_INC(ep, drop_rx);
-	quic_endpoint_unref(ep);
+	quic_endpoint_drop_list_ref(ep);
 	return ret;
 }
 

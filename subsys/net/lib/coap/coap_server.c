@@ -155,6 +155,18 @@ static int coap_service_send_internal(const struct coap_service *service,
 				      struct coap_oscore_protect_params *oscore_params);
 
 #if defined(CONFIG_COAP_OSCORE)
+/* An Empty Acknowledgment or Reset belongs to the messaging layer, which OSCORE
+ * does not protect (RFC 8613, section 4.2). The Code field is compared as
+ * received: coap_header_get_code() reports a code it does not know as 0.00.
+ */
+static bool is_empty_ack_or_reset(const struct coap_packet *cpkt)
+{
+	uint8_t type = coap_header_get_type(cpkt);
+
+	return cpkt->data[1] == COAP_CODE_EMPTY &&
+	       (type == COAP_TYPE_ACK || type == COAP_TYPE_RESET);
+}
+
 static int init_error_response_packet(struct coap_packet *response,
 				      const struct coap_packet *request, uint8_t code, uint8_t *buf,
 				      size_t buf_len)
@@ -162,8 +174,13 @@ static int init_error_response_packet(struct coap_packet *response,
 	uint8_t token[COAP_TOKEN_MAX_LEN];
 	uint8_t tkl = coap_header_get_token(request, token);
 	uint16_t id = coap_header_get_id(request);
-	uint8_t type = (coap_header_get_type(request) == COAP_TYPE_CON) ? COAP_TYPE_ACK
-									: COAP_TYPE_NON_CON;
+	uint8_t request_type = coap_header_get_type(request);
+	uint8_t type = (request_type == COAP_TYPE_CON) ? COAP_TYPE_ACK : COAP_TYPE_NON_CON;
+
+	/* RFC 7252, section 4.2: an Acknowledgment or Reset is never answered. */
+	if (request_type == COAP_TYPE_ACK || request_type == COAP_TYPE_RESET) {
+		return -EINVAL;
+	}
 
 	return coap_packet_init(response, buf, buf_len, COAP_VERSION_1, type, tkl, token, code, id);
 }
@@ -419,6 +436,15 @@ static int coap_server_process(int sock_fd)
 		return ret;
 	}
 
+	/* RFC 7252, section 3: a message with an unknown version number is
+	 * silently ignored.
+	 */
+	if (coap_header_get_version(&request) != COAP_VERSION_1) {
+		LOG_DBG("Ignoring message with unknown version %u",
+			coap_header_get_version(&request));
+		return 0;
+	}
+
 	/* RFC 7252 Section 5.4.1: Check for unsupported critical options before processing.
 	 * This must happen before any OSCORE-specific logic to ensure fail-closed behavior.
 	 */
@@ -643,7 +669,7 @@ static int coap_server_process(int sock_fd)
 				oscore_ctx; /* persists into observer via coap_observer_init */
 		}
 
-	} else if (service->oscore_required) {
+	} else if (service->oscore_required && !is_empty_ack_or_reset(&request)) {
 		LOG_WRN("Service requires OSCORE but request is not protected");
 		(void)send_error_response(service, &request, COAP_RESPONSE_CODE_UNAUTHORIZED,
 					  net_sad(&client_addr), client_addr_len, buf, sizeof(buf));
@@ -654,10 +680,17 @@ static int coap_server_process(int sock_fd)
 
 	type = coap_header_get_type(&request);
 
-	pending = coap_pending_received(&request, service->data->pending, MAX_PENDINGS);
-	if (pending) {
-		switch (type) {
-		case COAP_TYPE_RESET:
+	if (type == COAP_TYPE_ACK || type == COAP_TYPE_RESET) {
+		/* RFC 7252, section 4.4: matched by message ID and endpoint. */
+		pending = coap_pending_received_from(&request, net_sad(&client_addr),
+						     service->data->pending, MAX_PENDINGS);
+		if (pending == NULL) {
+			LOG_WRN("Unexpected type %d without pending packet", type);
+			ret = -EINVAL;
+			goto unlock;
+		}
+
+		if (type == COAP_TYPE_RESET) {
 			/* A reset is an empty message, so it carries no token
 			 * that could say which observer it is about. It answers
 			 * a pending notification, and the address is what
@@ -665,21 +698,10 @@ static int coap_server_process(int sock_fd)
 			 */
 			coap_service_remove_observer(service, NULL, net_sad(&client_addr), NULL,
 						     0U);
-			__fallthrough;
-		case COAP_TYPE_ACK:
-			coap_server_free(pending->data);
-			coap_pending_clear(pending);
-			break;
-		default:
-			LOG_WRN("Unexpected pending type %d", type);
-			ret = -EINVAL;
-			goto unlock;
 		}
 
-		goto unlock;
-	} else if (type == COAP_TYPE_ACK || type == COAP_TYPE_RESET) {
-		LOG_WRN("Unexpected type %d without pending packet", type);
-		ret = -EINVAL;
+		coap_server_free(pending->data);
+		coap_pending_clear(pending);
 		goto unlock;
 	}
 

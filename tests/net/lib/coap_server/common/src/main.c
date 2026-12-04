@@ -11,6 +11,7 @@
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/socket.h>
 #include <zephyr/net/tls_credentials.h>
+#include <zephyr/sys/byteorder.h>
 
 static int coap_method1(struct coap_resource *resource, struct coap_packet *request,
 			struct net_sockaddr *addr, net_socklen_t addr_len)
@@ -519,13 +520,8 @@ ZTEST(coap_service, test_ipv4_request_gets_reply)
 	zsock_close(sock);
 }
 
-#ifdef CONFIG_NET_SOCKETS_ENABLE_DTLS
 #define SERVICE_WAIT_TRIES 100U
 #define SERVICE_WAIT_MS 10U
-#define PING_REPLY_TIMEOUT_MS 1000U
-
-static const uint8_t service_C_psk[] = { 0x01, 0x02, 0x03, 0x04 };
-static const char service_C_psk_id[] = "coap_server_test";
 
 static void wait_for_service(const struct coap_service *service, int running)
 {
@@ -535,12 +531,198 @@ static void wait_for_service(const struct coap_service *service, int running)
 	}
 }
 
+#define PENDING_ACK_TIMEOUT_MS 100U
+#define PENDING_RECV_TIMEOUT_MS 1000
+
+static const struct net_sockaddr_in6 service_A_addr = {
+	.sin6_family = NET_AF_INET6,
+	.sin6_port = net_htons(4242),
+	.sin6_addr = NET_IN6ADDR_LOOPBACK_INIT,
+};
+
+/* Client sockets of the running test, closed when it ends. */
+static int client_socks[2] = { -1, -1 };
+
+/* Opens a client socket on the loopback address and reports its endpoint. */
+static int open_client(struct net_sockaddr_in6 *addr)
+{
+	net_socklen_t addr_len = sizeof(*addr);
+	int *slot = NULL;
+	int sock;
+
+	ARRAY_FOR_EACH_PTR(client_socks, client_sock) {
+		if (*client_sock < 0) {
+			slot = client_sock;
+			break;
+		}
+	}
+
+	zassert_not_null(slot, "too many client sockets");
+
+	*addr = (struct net_sockaddr_in6){
+		.sin6_family = NET_AF_INET6,
+		.sin6_addr = NET_IN6ADDR_LOOPBACK_INIT,
+	};
+
+	sock = zsock_socket(NET_AF_INET6, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+	zassert_true(sock >= 0, "socket() failed");
+	*slot = sock;
+	zassert_ok(zsock_bind(sock, (struct net_sockaddr *)addr, sizeof(*addr)));
+	zassert_ok(zsock_getsockname(sock, (struct net_sockaddr *)addr, &addr_len));
+
+	return sock;
+}
+
+/* Has service_A send a Confirmable message to a client, returns its ID. */
+static uint16_t send_confirmable(const struct net_sockaddr_in6 *dst)
+{
+	struct coap_transmission_parameters params = coap_get_transmission_parameters();
+	uint16_t id = coap_next_id();
+	struct coap_packet cpkt;
+	uint8_t buf[16];
+
+	params.ack_timeout = PENDING_ACK_TIMEOUT_MS;
+	params.coap_backoff_percent = 200;
+	params.max_retransmission = 3;
+
+	zassert_ok(coap_packet_init(&cpkt, buf, sizeof(buf), COAP_VERSION_1, COAP_TYPE_CON, 0,
+				    NULL, COAP_RESPONSE_CODE_CONTENT, id));
+	zassert_ok(coap_service_send(&service_A, &cpkt, (const struct net_sockaddr *)dst,
+				     sizeof(*dst), &params));
+
+	return id;
+}
+
+static void send_empty(int sock, uint8_t type, uint16_t id)
+{
+	struct coap_packet cpkt;
+	uint8_t buf[4];
+
+	zassert_ok(coap_packet_init(&cpkt, buf, sizeof(buf), COAP_VERSION_1, type, 0, NULL,
+				    COAP_CODE_EMPTY, id));
+	zassert_equal(zsock_sendto(sock, cpkt.data, cpkt.offset, 0,
+				   (const struct net_sockaddr *)&service_A_addr,
+				   sizeof(service_A_addr)),
+		      cpkt.offset);
+}
+
+/* Whether a message of the given type and ID arrives on the socket in time.
+ * Other messages that arrive meanwhile are dropped.
+ */
+static bool message_received(int sock, uint8_t type, uint16_t id)
+{
+	k_timepoint_t end = sys_timepoint_calc(K_MSEC(PENDING_RECV_TIMEOUT_MS));
+	struct zsock_pollfd pfd = {
+		.fd = sock,
+		.events = ZSOCK_POLLIN,
+	};
+	struct coap_packet cpkt;
+	uint8_t buf[64];
+	ssize_t len;
+
+	while (zsock_poll(&pfd, 1, k_ticks_to_ms_ceil32(sys_timepoint_timeout(end).ticks)) == 1) {
+		len = zsock_recv(sock, buf, sizeof(buf), 0);
+		if (len < 0 || coap_packet_parse(&cpkt, buf, len, NULL, 0) < 0) {
+			return false;
+		}
+
+		if (coap_header_get_type(&cpkt) == type && coap_header_get_id(&cpkt) == id) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/* RFC 7252, section 4.4: an Acknowledgment or Reset matches a Confirmable
+ * message by its message ID and by the endpoint the message was sent to. One
+ * with the right message ID from another endpoint leaves the retransmissions
+ * running, the one from the recipient stops them.
+ */
+static void test_empty_from_other_endpoint(uint8_t type)
+{
+	struct net_sockaddr_in6 recipient_addr;
+	struct net_sockaddr_in6 other_addr;
+	int recipient;
+	int other;
+	uint16_t id;
+
+	wait_for_service(&service_A, 1);
+	zassert_equal(coap_service_is_running(&service_A), 1);
+
+	recipient = open_client(&recipient_addr);
+	other = open_client(&other_addr);
+
+	id = send_confirmable(&recipient_addr);
+	zassert_true(message_received(recipient, COAP_TYPE_CON, id),
+		     "the message did not arrive");
+
+	send_empty(other, type, id);
+	zassert_true(message_received(recipient, COAP_TYPE_CON, id),
+		     "another endpoint stopped the retransmissions");
+
+	send_empty(recipient, type, id);
+	zassert_false(message_received(recipient, COAP_TYPE_CON, id),
+		      "the recipient did not stop the retransmissions");
+}
+
+ZTEST(coap_service, test_ack_from_other_endpoint)
+{
+	test_empty_from_other_endpoint(COAP_TYPE_ACK);
+}
+
+ZTEST(coap_service, test_reset_from_other_endpoint)
+{
+	test_empty_from_other_endpoint(COAP_TYPE_RESET);
+}
+
+/* The message ID of a request is chosen by the client, so it may be the same
+ * as that of a Confirmable message the server is waiting on from that client.
+ * The request is served, and the message stays pending.
+ */
+ZTEST(coap_service, test_request_with_pending_message_id)
+{
+	struct net_sockaddr_in6 recipient_addr;
+	struct coap_packet request;
+	uint8_t buf[32];
+	int recipient;
+	uint16_t id;
+
+	wait_for_service(&service_A, 1);
+	zassert_equal(coap_service_is_running(&service_A), 1);
+
+	recipient = open_client(&recipient_addr);
+
+	id = send_confirmable(&recipient_addr);
+	zassert_true(message_received(recipient, COAP_TYPE_CON, id),
+		     "the message did not arrive");
+
+	zassert_ok(coap_packet_init(&request, buf, sizeof(buf), COAP_VERSION_1, COAP_TYPE_CON,
+				    0, NULL, COAP_METHOD_GET, id));
+	zassert_ok(coap_packet_append_option(&request, COAP_OPTION_URI_PATH, "res1", 4));
+	zassert_equal(zsock_sendto(recipient, request.data, request.offset, 0,
+				   (const struct net_sockaddr *)&service_A_addr,
+				   sizeof(service_A_addr)),
+		      request.offset);
+
+	zassert_true(message_received(recipient, COAP_TYPE_ACK, id),
+		     "the request was not served");
+	zassert_true(message_received(recipient, COAP_TYPE_CON, id),
+		     "the request stopped the retransmissions");
+
+	send_empty(recipient, COAP_TYPE_ACK, id);
+	zassert_false(message_received(recipient, COAP_TYPE_CON, id),
+		      "the recipient did not stop the retransmissions");
+}
+
+#ifdef CONFIG_NET_SOCKETS_ENABLE_DTLS
+#define PING_REPLY_TIMEOUT_MS 1000U
+
+static const uint8_t service_C_psk[] = { 0x01, 0x02, 0x03, 0x04 };
+static const char service_C_psk_id[] = "coap_server_test";
+
 static bool ping_service_A(int sock, int timeout_ms)
 {
-	struct net_sockaddr_in6 dst = {
-		.sin6_family = NET_AF_INET6,
-		.sin6_port = net_htons(4242),
-	};
 	struct zsock_pollfd pfd = {
 		.fd = sock,
 		.events = ZSOCK_POLLIN,
@@ -549,10 +731,6 @@ static bool ping_service_A(int sock, int timeout_ms)
 	uint8_t buf[64];
 	uint8_t rsp[64];
 	ssize_t len;
-
-	if (zsock_inet_pton(NET_AF_INET6, "::1", &dst.sin6_addr) != 1) {
-		return false;
-	}
 
 	if (coap_packet_init(&request, buf, sizeof(buf), COAP_VERSION_1, COAP_TYPE_CON, 0, NULL,
 			     COAP_METHOD_GET, coap_next_id()) != 0) {
@@ -563,8 +741,9 @@ static bool ping_service_A(int sock, int timeout_ms)
 		return false;
 	}
 
-	if (zsock_sendto(sock, request.data, request.offset, 0, (struct net_sockaddr *)&dst,
-			 sizeof(dst)) != request.offset) {
+	if (zsock_sendto(sock, request.data, request.offset, 0,
+			 (const struct net_sockaddr *)&service_A_addr,
+			 sizeof(service_A_addr)) != request.offset) {
 		return false;
 	}
 
@@ -638,4 +817,74 @@ ZTEST(coap_service, test_dtls_service_in_full_poll_set)
 }
 #endif /* CONFIG_NET_SOCKETS_ENABLE_DTLS */
 
-ZTEST_SUITE(coap_service, NULL, NULL, NULL, NULL, NULL);
+/* RFC 7252, section 3: a message with an unknown version number is silently
+ * ignored. The same request with version 1 is answered.
+ */
+ZTEST(coap_service, test_unknown_version_ignored)
+{
+	static const uint8_t versions[] = { 0U, 2U, 3U, COAP_VERSION_1 };
+	struct net_sockaddr_in dst = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(5700),
+	};
+	struct zsock_pollfd pfd;
+	struct coap_packet request;
+	uint8_t buf[64];
+	uint8_t rsp[64];
+	int sock;
+	ssize_t len;
+
+	zassert_equal(zsock_inet_pton(NET_AF_INET, "127.0.0.1", &dst.sin_addr), 1);
+
+	for (int i = 0; i < 100 && coap_service_is_running(&service_D) != 1; i++) {
+		k_sleep(K_MSEC(10));
+	}
+	zassert_equal(coap_service_is_running(&service_D), 1);
+
+	sock = zsock_socket(NET_AF_INET, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+	zassert_true(sock >= 0);
+
+	pfd.fd = sock;
+	pfd.events = ZSOCK_POLLIN;
+
+	ARRAY_FOR_EACH(versions, i) {
+		zassert_ok(coap_packet_init(&request, buf, sizeof(buf), versions[i],
+					    COAP_TYPE_CON, 0, NULL, COAP_METHOD_GET,
+					    coap_next_id()));
+		zassert_ok(coap_packet_append_option(&request, COAP_OPTION_URI_PATH, "ping", 4));
+
+		len = zsock_sendto(sock, request.data, request.offset, 0,
+				   (struct net_sockaddr *)&dst, sizeof(dst));
+		zassert_equal(len, request.offset);
+
+		if (versions[i] != COAP_VERSION_1) {
+			zexpect_equal(zsock_poll(&pfd, 1, 200), 0,
+				      "reply to a request with version %u", versions[i]);
+			continue;
+		}
+
+		zassert_equal(zsock_poll(&pfd, 1, 1000), 1, "no reply to a request");
+
+		len = zsock_recv(sock, rsp, sizeof(rsp), 0);
+		zassert_true(len >= 4, "short reply");
+		zexpect_equal(rsp[1], COAP_RESPONSE_CODE_CONTENT);
+		zexpect_equal(sys_get_be16(&rsp[2]), coap_header_get_id(&request),
+			      "reply is not for the version 1 request");
+	}
+
+	zsock_close(sock);
+}
+
+static void coap_service_after(void *fixture)
+{
+	ARG_UNUSED(fixture);
+
+	ARRAY_FOR_EACH_PTR(client_socks, client_sock) {
+		if (*client_sock >= 0) {
+			(void)zsock_close(*client_sock);
+			*client_sock = -1;
+		}
+	}
+}
+
+ZTEST_SUITE(coap_service, NULL, NULL, NULL, coap_service_after, NULL);

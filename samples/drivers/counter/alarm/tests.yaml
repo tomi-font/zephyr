@@ -29,7 +29,9 @@ tests:
       - nrf54l15dk/nrf54l15/cpuapp
       - nrf54l15dk/nrf54l15/cpuflpr
       - nrf54lm20dk/nrf54lm20a/cpuapp
+      - nrf54lm20dk/nrf54lm20a/cpuapp/ite
       - nrf54lm20dk/nrf54lm20b/cpuapp
+      - nrf54lm20dk/nrf54lm20b/cpuapp/ite
       - nrf54lv10dk/nrf54lv10a/cpuapp
       - nrf54lv10dk/nrf54lv10a/cpuapp/ns
       - nrf54lv10dk/nrf54lv10a/cpuflpr
@@ -77,5 +79,14 @@ tests:
     extra_configs:
       # Timer Counter flag needs to be disabled for RTC node to be selected
       - CONFIG_COUNTER_TIMER_STM32=n
+    tags:
+      - rtc
+  sample.drivers.counter.alarm.mchp_rtc:
+    # Uses the RTC peripheral instead of TC via boards/<board>_rtc.overlay
+    platform_allow:
+      - pic32cm_jh01_cpro
+      - pic32cm_jh01_cnano
+    extra_args:
+      - FILE_SUFFIX=rtc
     tags:
       - rtc

@@ -24,6 +24,7 @@ LOG_MODULE_REGISTER(net_test, CONFIG_QUIC_LOG_LEVEL);
 #include "quic_stats.h"
 #include "quic_test.h"
 #include "certificate.h"
+#include "certificate_chain.h"
 
 #if defined(CONFIG_QUIC_LOG_LEVEL_DBG)
 #define DBG(fmt, ...) printk(fmt, ##__VA_ARGS__)
@@ -181,6 +182,12 @@ static struct quic_endpoint *reset_test_ep(struct quic_endpoint *ep)
 	k_mutex_init(&ep->pending.lock);
 	k_mutex_init(&ep->send_lock);
 
+	/* The stream limits a real endpoint starts with, so that frames for
+	 * the first streams of the peer are within them.
+	 */
+	ep->rx_sl.max_bidi = CONFIG_QUIC_INITIAL_MAX_STREAMS_BIDI;
+	ep->rx_sl.max_uni = CONFIG_QUIC_INITIAL_MAX_STREAMS_UNI;
+
 	return ep;
 }
 
@@ -304,6 +311,29 @@ static void setup_certs(void)
 				 client_private_key, sizeof(client_private_key));
 	if (ret < 0) {
 		LOG_ERR("Failed to register client private key: %d", ret);
+	}
+
+	ret = tls_credential_add(INTERMEDIATE_CERTIFICATE_TAG,
+				 TLS_CREDENTIAL_CA_CERTIFICATE,
+				 intermediate_certificate,
+				 sizeof(intermediate_certificate));
+	if (ret < 0) {
+		LOG_ERR("Failed to register intermediate CA certificate: %d", ret);
+	}
+
+	ret = tls_credential_add(CHAIN_SERVER_CERTIFICATE_TAG,
+				 TLS_CREDENTIAL_PUBLIC_CERTIFICATE,
+				 chain_server_certificate,
+				 sizeof(chain_server_certificate));
+	if (ret < 0) {
+		LOG_ERR("Failed to register chain server public certificate: %d", ret);
+	}
+
+	ret = tls_credential_add(CHAIN_SERVER_CERTIFICATE_TAG,
+				 TLS_CREDENTIAL_PRIVATE_KEY,
+				 chain_server_private_key, sizeof(chain_server_private_key));
+	if (ret < 0) {
+		LOG_ERR("Failed to register chain server private key: %d", ret);
 	}
 
 	ret = tls_credential_add(QUIC_EXTERNAL_PSK_TAG, TLS_CREDENTIAL_PSK,
@@ -7084,6 +7114,7 @@ static void link_test_stream(struct quic_stream *stream, struct quic_context *ct
 	k_mutex_init(&stream->cond.data_available);
 	k_condvar_init(&stream->cond.recv);
 	k_poll_signal_init(&stream->recv.signal);
+	k_poll_signal_init(&stream->send.signal);
 	k_mutex_init(&stream->tx_lock);
 
 	sys_slist_append(&ctx->streams, &stream->node);
@@ -7329,6 +7360,275 @@ ZTEST(net_socket_quic, test_494_stop_sending_for_stream_never_opened)
 	ret = stop_sending_for_stream(ep, ctx, 0);
 	zassert_true(ret >= 0, "STOP_SENDING for an unknown peer stream must be ignored (%d)",
 		     ret);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+#define TEST_STREAM_FIN (QUIC_FRAME_TYPE_STREAM_BASE | 0x01) /* FIN, data to the end */
+
+/* Hand a payload with one frame for a stream to the frame parser, from a
+ * fresh endpoint attached to a listening context so that the parser can find
+ * the connection the stream belongs to. A frame that closes the connection
+ * leaves the endpoint closing, so every frame gets a fresh one.
+ */
+static int frame_for_stream(struct quic_context *ctx, bool is_server, uint8_t type,
+			    uint8_t stream_id)
+{
+	/* The field after the stream ID is the error code of RESET_STREAM
+	 * and the limit of MAX_STREAM_DATA and STREAM_DATA_BLOCKED. The
+	 * final size of RESET_STREAM follows it.
+	 */
+	const uint8_t payload[] = { type, stream_id, 0x3f, 0x00 };
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	bool ack_only = false;
+	size_t len;
+	int ret;
+
+	if (type == TEST_STREAM_FIN) {
+		len = 2;
+	} else if (type == QUIC_FRAME_TYPE_RESET_STREAM) {
+		len = 4;
+	} else {
+		len = 3;
+	}
+
+	ep->is_server = is_server;
+
+	/* The parser drops a reference when it gives up on the connection */
+	atomic_set(&ep->refcount, 2);
+	sys_slist_append(&ctx->endpoints, &ep->node);
+
+	ret = handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					 payload, len, len, &ack_only);
+
+	(void)sys_slist_find_and_remove(&ctx->endpoints, &ep->node);
+
+	return ret;
+}
+
+ZTEST(net_socket_quic, test_563_stream_frames_in_the_wrong_direction)
+{
+	static const uint8_t to_send_only[] = {
+		TEST_STREAM_FIN,
+		QUIC_FRAME_TYPE_RESET_STREAM,
+		QUIC_FRAME_TYPE_STREAM_DATA_BLOCKED,
+	};
+	/* The stream states are private to the stack, so the test stream
+	 * starts in a state of its own. A frame that is handled moves it on.
+	 */
+	static const struct smf_state test_stream_state =
+		SMF_CREATE_STATE(NULL, NULL, NULL, NULL, NULL);
+	static struct quic_stream stream;
+	struct quic_context *ctx;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54394");
+
+	/* As a server, stream 3 is our first unidirectional stream, which is
+	 * send-only for us. The peer cannot send on it, reset it or be
+	 * blocked on it (RFC 9000 ch. 19.4, 19.8 and 19.13), whether the
+	 * stream is open or closed already.
+	 */
+	ctx->stream_id_counter[1] = 1;
+	link_test_stream(&stream, ctx, &test_ep_a, 3);
+	smf_set_initial(SMF_CTX(&stream.state.ctx), &test_stream_state);
+	atomic_set(&stream.refcount, 1);
+
+	for (size_t i = 0; i < ARRAY_SIZE(to_send_only); i++) {
+		ret = frame_for_stream(ctx, true, to_send_only[i], 3);
+		zexpect_equal(ret, -EPROTO,
+			      "Frame 0x%02x for an open send-only stream must close the "
+			      "connection (%d)", to_send_only[i], ret);
+	}
+
+	zexpect_false(stream.rx_buf.fin_received, "A send-only stream received a FIN");
+	zexpect_false(stream.read_closed, "A send-only stream was reset by the peer");
+	zexpect_equal(atomic_get(&stream.refcount), 1, "Frames changed the stream references");
+	unlink_test_stream(&stream, ctx);
+
+	for (size_t i = 0; i < ARRAY_SIZE(to_send_only); i++) {
+		ret = frame_for_stream(ctx, true, to_send_only[i], 3);
+		zexpect_equal(ret, -EPROTO,
+			      "Frame 0x%02x for a closed send-only stream must close the "
+			      "connection (%d)", to_send_only[i], ret);
+	}
+
+	/* Stream 2 is a unidirectional stream of the client, receive-only
+	 * for us, so the peer cannot give us credit to send on it
+	 * (ch. 19.10).
+	 */
+	link_test_stream(&stream, ctx, &test_ep_a, 2);
+	k_poll_signal_init(&stream.send.signal);
+	atomic_set(&stream.refcount, 1);
+
+	ret = frame_for_stream(ctx, true, QUIC_FRAME_TYPE_MAX_STREAM_DATA, 2);
+	zexpect_equal(ret, -EPROTO,
+		      "MAX_STREAM_DATA for a receive-only stream must close the connection (%d)",
+		      ret);
+	zexpect_equal(stream.remote_max_data, 0, "A receive-only stream got credit to send");
+	zexpect_equal(atomic_get(&stream.refcount), 1, "Frames changed the stream references");
+	unlink_test_stream(&stream, ctx);
+
+	/* MAX_STREAM_DATA for a stream of our own that was never opened is an
+	 * error too (ch. 19.10): streams 5 and 7 are the next bidirectional
+	 * and unidirectional ones after streams 1 and 3.
+	 */
+	ctx->stream_id_counter[0] = 1;
+
+	ret = frame_for_stream(ctx, true, QUIC_FRAME_TYPE_MAX_STREAM_DATA, 5);
+	zexpect_equal(ret, -EPROTO,
+		      "MAX_STREAM_DATA for a bidirectional stream that was never opened "
+		      "must close the connection (%d)", ret);
+	ret = frame_for_stream(ctx, true, QUIC_FRAME_TYPE_MAX_STREAM_DATA, 7);
+	zexpect_equal(ret, -EPROTO,
+		      "MAX_STREAM_DATA for a unidirectional stream that was never opened "
+		      "must close the connection (%d)", ret);
+
+	/* For streams of our own that are closed already, it is a late frame
+	 * and is ignored.
+	 */
+	ret = frame_for_stream(ctx, true, QUIC_FRAME_TYPE_MAX_STREAM_DATA, 1);
+	zexpect_true(ret >= 0, "MAX_STREAM_DATA for a closed stream must be ignored (%d)", ret);
+	ret = frame_for_stream(ctx, true, QUIC_FRAME_TYPE_MAX_STREAM_DATA, 3);
+	zexpect_true(ret >= 0, "MAX_STREAM_DATA for a closed stream must be ignored (%d)", ret);
+
+	/* The peer can reset and be blocked on its own unidirectional stream
+	 * and on a bidirectional stream of ours.
+	 */
+	ret = frame_for_stream(ctx, true, QUIC_FRAME_TYPE_RESET_STREAM, 2);
+	zexpect_true(ret >= 0, "RESET_STREAM for a receive-only stream failed (%d)", ret);
+	ret = frame_for_stream(ctx, true, QUIC_FRAME_TYPE_STREAM_DATA_BLOCKED, 2);
+	zexpect_true(ret >= 0, "STREAM_DATA_BLOCKED for a receive-only stream failed (%d)", ret);
+	ret = frame_for_stream(ctx, true, QUIC_FRAME_TYPE_RESET_STREAM, 1);
+	zexpect_true(ret >= 0, "RESET_STREAM for a bidirectional stream failed (%d)", ret);
+	ret = frame_for_stream(ctx, true, QUIC_FRAME_TYPE_STREAM_DATA_BLOCKED, 1);
+	zexpect_true(ret >= 0, "STREAM_DATA_BLOCKED for a bidirectional stream failed (%d)",
+		     ret);
+
+	/* As a client, stream 2 is our own unidirectional stream and stream
+	 * 3 one of the server.
+	 */
+	ret = frame_for_stream(ctx, false, TEST_STREAM_FIN, 2);
+	zexpect_equal(ret, -EPROTO,
+		      "STREAM for a send-only stream must close the connection (%d)", ret);
+	ret = frame_for_stream(ctx, false, QUIC_FRAME_TYPE_MAX_STREAM_DATA, 3);
+	zexpect_equal(ret, -EPROTO,
+		      "MAX_STREAM_DATA for a receive-only stream must close the connection (%d)",
+		      ret);
+
+	ctx->stream_id_counter[0] = 0;
+	ctx->stream_id_counter[1] = 0;
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+#define TEST_PEER_STREAM_LIMIT 1000U
+
+/* Hand a payload with one frame for a stream to the frame parser, as
+ * frame_for_stream() does, from an endpoint that allows the peer
+ * TEST_PEER_STREAM_LIMIT streams of each type. The stream ID can be of
+ * any size.
+ */
+static int frame_for_stream_id(struct quic_context *ctx, bool is_server, uint8_t type,
+			       uint64_t stream_id)
+{
+	/* Type, stream ID and up to two fields after it, all 0 */
+	uint8_t payload[1 + 8 + 2] = { type };
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	bool ack_only = false;
+	size_t len;
+	int ret;
+
+	ret = quic_put_varint(&payload[1], 8, stream_id);
+	zassert_true(ret > 0, "Cannot encode stream ID %" PRIu64 " (%d)", stream_id, ret);
+
+	/* RESET_STREAM has an error code and a final size after the stream
+	 * ID, the other frames one field.
+	 */
+	len = 1 + ret + (type == QUIC_FRAME_TYPE_RESET_STREAM ? 2 : 1);
+
+	ep->is_server = is_server;
+	ep->rx_sl.max_bidi = TEST_PEER_STREAM_LIMIT;
+	ep->rx_sl.max_uni = TEST_PEER_STREAM_LIMIT;
+
+	/* The parser drops a reference when it gives up on the connection */
+	atomic_set(&ep->refcount, 2);
+	sys_slist_append(&ctx->endpoints, &ep->node);
+
+	ret = handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					 payload, len, len, &ack_only);
+
+	(void)sys_slist_find_and_remove(&ctx->endpoints, &ep->node);
+
+	return ret;
+}
+
+ZTEST(net_socket_quic, test_583_frames_beyond_the_stream_limit)
+{
+	/* Each frame for each type of stream of the peer that it can carry,
+	 * so that the stream limit is what decides (RFC 9000 ch. 19.4, 19.5,
+	 * 19.10 and 19.13).
+	 */
+	static const struct {
+		uint8_t type;
+		bool uni;
+	} cases[] = {
+		{ QUIC_FRAME_TYPE_RESET_STREAM, false },
+		{ QUIC_FRAME_TYPE_RESET_STREAM, true },
+		{ QUIC_FRAME_TYPE_STOP_SENDING, false },
+		{ QUIC_FRAME_TYPE_MAX_STREAM_DATA, false },
+		{ QUIC_FRAME_TYPE_STREAM_DATA_BLOCKED, false },
+		{ QUIC_FRAME_TYPE_STREAM_DATA_BLOCKED, true },
+	};
+	struct quic_context *ctx;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54442");
+
+	for (int role = 0; role < 2; role++) {
+		bool is_server = role == 0;
+
+		for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+			/* Bit 0 of a stream ID is set for a stream of the
+			 * server and bit 1 for a unidirectional stream
+			 * (ch. 2.1). As a server, stream 4000 is the client
+			 * bidirectional stream with sequence number 1000.
+			 */
+			uint64_t bits = is_server ? 0U : 1U;
+			uint64_t last;
+			uint64_t beyond;
+
+			if (cases[i].uni) {
+				bits |= 2U;
+			}
+
+			last = ((uint64_t)(TEST_PEER_STREAM_LIMIT - 1U) << 2) | bits;
+			beyond = ((uint64_t)TEST_PEER_STREAM_LIMIT << 2) | bits;
+
+			/* The last stream the peer may open is not open yet,
+			 * which is not an error.
+			 */
+			ret = frame_for_stream_id(ctx, is_server, cases[i].type, last);
+			zexpect_true(ret >= 0,
+				     "Frame 0x%02x for stream %" PRIu64 " within the limit "
+				     "failed (%d)", cases[i].type, last, ret);
+
+			/* RFC 9000 ch. 4.6: "An endpoint that receives a
+			 * frame with a stream ID exceeding the limit it has
+			 * sent MUST treat this as a connection error of type
+			 * STREAM_LIMIT_ERROR".
+			 */
+			ret = frame_for_stream_id(ctx, is_server, cases[i].type, beyond);
+			zexpect_equal(ret, -EPROTO,
+				      "Frame 0x%02x for stream %" PRIu64 " beyond the limit "
+				      "must close the connection (%d)", cases[i].type, beyond,
+				      ret);
+		}
+	}
 
 	ret = quic_connection_close(sock);
 	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
@@ -8249,6 +8549,234 @@ ZTEST(net_socket_quic, test_549_stream_shutdown_failure_sets_errno)
 	multi_server_stop(1);
 }
 
+/* Wait for a stream of the peer and accept it */
+static int accept_peer_stream(int conn_sock)
+{
+	struct zsock_pollfd pfd = {
+		.fd = conn_sock,
+		.events = ZSOCK_POLLIN,
+	};
+	int ret;
+
+	ret = zsock_poll(&pfd, 1, 5 * POLL_TIMEOUT_MS);
+	if (ret <= 0) {
+		return -1;
+	}
+
+	return zsock_accept(conn_sock, NULL, NULL);
+}
+
+/* Open a unidirectional stream on a connection and send one byte on it, so
+ * that the peer sees the stream, and accept the stream on the other end.
+ */
+static void open_uni_stream_pair(int conn_sock, enum quic_stream_initiator initiator,
+				 int peer_conn_sock, int *own, int *peer)
+{
+	static const uint8_t byte = 'u';
+	int ret;
+
+	*own = quic_stream_open(conn_sock, initiator, QUIC_STREAM_UNIDIRECTIONAL, 0);
+	zassert_true(*own >= 0, "Cannot open a unidirectional stream (%d)", *own);
+
+	ret = quic_test_send_all(*own, &byte, sizeof(byte));
+	zassert_ok(ret, "Cannot send on a send-only stream (%d)", ret);
+
+	*peer = accept_peer_stream(peer_conn_sock);
+	zassert_true(*peer >= 0, "The unidirectional stream was not accepted (%d)", errno);
+}
+
+/* The peer checks the direction of every stream frame, so a frame sent in
+ * the wrong direction closes the connection, and the echo on the
+ * bidirectional stream fails after it.
+ */
+ZTEST(net_socket_quic, test_551_send_only_stream_sends_no_stop_sending)
+{
+	int client_uni;
+	int server_copy;
+	int ret;
+
+	multi_server_start();
+	multi_client_connect(0);
+
+	open_uni_stream_pair(multi_client_sock[0], QUIC_STREAM_CLIENT, multi_srv.conn[0],
+			     &client_uni, &server_copy);
+
+	/* The stream is send-only for the client, so shutting down its
+	 * receiving half sends no STOP_SENDING (RFC 9000 ch. 19.5).
+	 */
+	ret = zsock_shutdown(client_uni, ZSOCK_SHUT_RD);
+	zexpect_ok(ret, "shutdown(SHUT_RD) of a send-only stream failed (%d)", errno);
+	multi_client_echo(multi_client_stream[0], 0xb0);
+
+	/* It is receive-only for the server, which sends no FIN on it when
+	 * it closes it (ch. 19.8).
+	 */
+	ret = zsock_close(server_copy);
+	zexpect_ok(ret, "Cannot close a receive-only stream (%d)", errno);
+	multi_client_echo(multi_client_stream[0], 0xb1);
+
+	ret = zsock_close(client_uni);
+	zexpect_ok(ret, "Cannot close a send-only stream (%d)", errno);
+
+	multi_server_stop(1);
+}
+
+ZTEST(net_socket_quic, test_558_receive_only_stream_sends_nothing)
+{
+	static const uint8_t byte = 'u';
+	int server_uni;
+	int client_copy;
+	int ret;
+
+	multi_server_start();
+	multi_client_connect(0);
+
+	open_uni_stream_pair(multi_srv.conn[0], QUIC_STREAM_SERVER, multi_client_sock[0],
+			     &server_uni, &client_copy);
+
+	/* The stream is receive-only for the client. Nothing can be sent on
+	 * it, and neither shutdown() nor close() sends a FIN on it
+	 * (RFC 9000 ch. 19.8).
+	 */
+	errno = 0;
+	ret = zsock_send(client_copy, &byte, sizeof(byte), 0);
+	zexpect_equal(ret, -1, "send() on a receive-only stream returned %d", ret);
+	zexpect_equal(errno, EPIPE, "send() on a receive-only stream set errno to %d", errno);
+	multi_client_echo(multi_client_stream[0], 0xb2);
+
+	ret = zsock_shutdown(client_copy, ZSOCK_SHUT_WR);
+	zexpect_ok(ret, "shutdown(SHUT_WR) of a receive-only stream failed (%d)", errno);
+	multi_client_echo(multi_client_stream[0], 0xb3);
+
+	ret = zsock_close(client_copy);
+	zexpect_ok(ret, "Cannot close a receive-only stream (%d)", errno);
+	multi_client_echo(multi_client_stream[0], 0xb4);
+
+	ret = zsock_close(server_uni);
+	zexpect_ok(ret, "Cannot close a send-only stream (%d)", errno);
+
+	multi_server_stop(1);
+}
+
+static void blocking_recv_thread(void *p1, void *p2, void *p3)
+{
+	int *ret = p2;
+	uint8_t byte;
+
+	ARG_UNUSED(p3);
+
+	*ret = zsock_recv(POINTER_TO_INT(p1), &byte, sizeof(byte), 0);
+}
+
+ZTEST(net_socket_quic, test_584_send_only_stream_reads_end_of_stream)
+{
+	static K_THREAD_STACK_DEFINE(stack, 2048);
+	static struct k_thread thread;
+	static int recv_ret;
+	uint8_t byte;
+	int client_uni;
+	int server_copy;
+	int ret;
+
+	multi_server_start();
+	multi_client_connect(0);
+
+	open_uni_stream_pair(multi_client_sock[0], QUIC_STREAM_CLIENT, multi_srv.conn[0],
+			     &client_uni, &server_copy);
+
+	/* The stream is send-only for the client, nothing arrives on it.
+	 * A blocking recv() returns the end of the stream at once, as after
+	 * shutdown(SHUT_RD), instead of waiting until the connection closes.
+	 */
+	recv_ret = -2;
+	k_thread_create(&thread, stack, K_THREAD_STACK_SIZEOF(stack),
+			blocking_recv_thread, INT_TO_POINTER(client_uni), &recv_ret, NULL,
+			K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+
+	ret = k_thread_join(&thread, K_SECONDS(1));
+	zexpect_ok(ret, "recv() on a send-only stream blocked");
+
+	if (ret != 0) {
+		struct quic_stream *stream = zvfs_get_fd_obj(client_uni, NULL, 0);
+
+		/* Let the blocked recv() go the way a reset of the stream does */
+		zassert_not_null(stream, "No stream behind fd %d", client_uni);
+		k_mutex_lock(&stream->cond.data_available, K_FOREVER);
+		stream->rx_buf.fin_received = true;
+		k_condvar_signal(&stream->cond.recv);
+		k_mutex_unlock(&stream->cond.data_available);
+
+		ret = k_thread_join(&thread, K_SECONDS(1));
+		zassert_ok(ret, "recv() did not return after it was woken up");
+	}
+
+	zexpect_equal(recv_ret, 0, "recv() on a send-only stream returned %d", recv_ret);
+
+	/* The missing halves are closed by definition, so shutting them down
+	 * succeeds and sends nothing that would close the connection.
+	 */
+	ret = zsock_shutdown(client_uni, ZSOCK_SHUT_RD);
+	zexpect_ok(ret, "shutdown(SHUT_RD) of a send-only stream failed (%d)", errno);
+
+	ret = zsock_recv(client_uni, &byte, sizeof(byte), 0);
+	zexpect_equal(ret, 0, "recv() after shutdown(SHUT_RD) returned %d (%d)", ret, errno);
+
+	ret = zsock_shutdown(server_copy, ZSOCK_SHUT_WR);
+	zexpect_ok(ret, "shutdown(SHUT_WR) of a receive-only stream failed (%d)", errno);
+	multi_client_echo(multi_client_stream[0], 0xb5);
+
+	ret = zsock_close(server_copy);
+	zexpect_ok(ret, "Cannot close a receive-only stream (%d)", errno);
+	ret = zsock_close(client_uni);
+	zexpect_ok(ret, "Cannot close a send-only stream (%d)", errno);
+
+	multi_server_stop(1);
+}
+
+ZTEST(net_socket_quic, test_552_readvertise_skips_send_only_streams)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	static struct quic_stream peer_bidi;
+	static struct quic_stream own_uni;
+	struct quic_context *ctx;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54398");
+
+	ep->is_server = true;
+	sys_slist_append(&ctx->endpoints, &ep->node);
+
+	/* As a server, stream 0 is a bidirectional stream of the client and
+	 * stream 3 a unidirectional stream of our own. Both have a limit that
+	 * was not advertised yet, but we receive nothing on stream 3, and
+	 * the peer would take a MAX_STREAM_DATA for it as a connection error
+	 * (RFC 9000 ch. 19.10).
+	 */
+	link_test_stream(&peer_bidi, ctx, ep, 0);
+	link_test_stream(&own_uni, ctx, ep, 3);
+	peer_bidi.local_max_data = 100U;
+	own_uni.local_max_data = 100U;
+	atomic_set(&peer_bidi.refcount, 1);
+	atomic_set(&own_uni.refcount, 1);
+
+	quic_readvertise_flow_control(ep);
+
+	zexpect_equal(peer_bidi.local_max_data_sent, 100U,
+		      "The limit of a stream we receive on was not advertised");
+	zexpect_equal(own_uni.local_max_data_sent, 0U,
+		      "A limit was advertised for a send-only stream");
+	zexpect_equal(atomic_get(&peer_bidi.refcount), 1, "Stream reference not given back");
+	zexpect_equal(atomic_get(&own_uni.refcount), 1, "Stream reference changed");
+
+	unlink_test_stream(&own_uni, ctx);
+	unlink_test_stream(&peer_bidi, ctx);
+	(void)sys_slist_find_and_remove(&ctx->endpoints, &ep->node);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
 ZTEST(net_socket_quic, test_503_close_notifies_only_its_connection)
 {
 	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
@@ -8870,6 +9398,228 @@ ZTEST(net_socket_quic, test_519_listener_kept_by_its_connections_is_not_taken_ov
 	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
 }
 
+ZTEST(net_socket_quic, test_559_closed_listener_starts_no_connection)
+{
+	static const char addr_str[] = "127.0.0.1:54396";
+	static const uint8_t version[] = { 0x00, 0x00, 0x00, 0x01 };
+	static const uint8_t dcid[] = { 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61 };
+	static const uint8_t scid[] = { 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78 };
+	struct net_sockaddr_in src_addr = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(4447),
+	};
+	uint8_t packet[32 + CONFIG_QUIC_TOKEN_MAX_LEN];
+	uint8_t token[CONFIG_QUIC_TOKEN_MAX_LEN];
+	struct quic_token_validation validation;
+	struct quic_long_header_info info;
+	struct quic_endpoint *listener;
+	struct quic_context *ctx;
+	size_t token_len;
+	size_t len = 0;
+	int sock;
+	int ret;
+
+	ret = net_addr_pton(NET_AF_INET, REMOTE_ADDR_IPV4, &src_addr.sin_addr);
+	zassert_ok(ret, "Cannot parse %s (%d)", REMOTE_ADDR_IPV4, ret);
+
+	/* The Initial packet that a client sends again after a Retry. Its
+	 * token passes the address validation, so a listener that is open
+	 * starts a connection for it.
+	 */
+	ret = quic_build_address_token(QUIC_TOKEN_RETRY, (struct net_sockaddr *)&src_addr,
+				       dcid, sizeof(dcid), token, sizeof(token), &token_len);
+	zassert_ok(ret, "Cannot build a Retry token (%d)", ret);
+
+	packet[len++] = 0xc0; /* Long header, Initial packet */
+	memcpy(&packet[len], version, sizeof(version));
+	len += sizeof(version);
+	packet[len++] = sizeof(dcid);
+	memcpy(&packet[len], dcid, sizeof(dcid));
+	len += sizeof(dcid);
+	packet[len++] = sizeof(scid);
+	memcpy(&packet[len], scid, sizeof(scid));
+	len += sizeof(scid);
+	packet[len++] = 0x40 | (token_len >> 8); /* Token length, 2 byte varint */
+	packet[len++] = token_len & 0xff;
+	memcpy(&packet[len], token, token_len);
+	len += token_len;
+	packet[len++] = 0x01; /* Length: the packet number only */
+	packet[len++] = 0x00; /* Packet number */
+
+	ret = quic_parse_long_header(&info, packet, len);
+	zassert_ok(ret, "Long header parse failed (%d)", ret);
+
+	ctx = open_test_listener(&sock, addr_str);
+	listener = ctx->listen;
+	zassert_not_null(listener, "No listener");
+
+	/* A connection still holds the listener as its parent when the
+	 * listening socket is closed
+	 */
+	atomic_inc(&listener->refcount);
+	held_listener = listener;
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+	zassert_equal(atomic_get(&listener->refcount), 1,
+		      "Listener not kept by its connection alone");
+
+	/* The UDP socket of the listener is still open, so the packet of a
+	 * new client reaches it
+	 */
+	ret = process_long_header(listener, (struct net_sockaddr *)&src_addr,
+				  sizeof(src_addr), &info, 1200);
+	zexpect_equal(ret, 1, "Initial packet on a closed listener not dropped (%d)", ret);
+	zexpect_equal(atomic_get(&listener->refcount), 1,
+		      "A closed listener started a connection");
+
+	/* The token is still unused: the packet was turned away before its
+	 * address validation, not by it
+	 */
+	ret = quic_validate_address_token((struct net_sockaddr *)&src_addr,
+					  token, token_len, &validation);
+	zexpect_ok(ret, "The token of the dropped packet was used (%d)", ret);
+
+	/* Once the connection lets the listener go, the address is free */
+	held_listener = NULL;
+	quic_test_endpoint_unref(listener);
+	zexpect_equal(atomic_get(&listener->refcount), 0, "Listener not released");
+
+	ctx = open_test_listener(&sock, addr_str);
+	zexpect_not_null(ctx->listen, "No listener");
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+/* Test 580: an Initial packet that arrives while the listening socket is
+ * being closed starts no connection. The close lets go of the listening
+ * context before it takes contexts_lock and marks the listener, so in
+ * between the receive path finds the listener on no context and not yet
+ * marked as closed.
+ */
+ZTEST(net_socket_quic, test_580_listener_being_closed_starts_no_connection)
+{
+	static const char addr_str[] = "127.0.0.1:54440";
+	static const uint8_t version[] = { 0x00, 0x00, 0x00, 0x01 };
+	static const uint8_t dcid[] = { 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x63 };
+	static const uint8_t scid[] = { 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x7a };
+	static uint8_t packet[64 + CONFIG_QUIC_TOKEN_MAX_LEN + 128];
+	struct net_sockaddr_in src_addr = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(4449),
+	};
+	struct quic_endpoint *client = reset_test_ep(&test_ep_b);
+	uint8_t token[CONFIG_QUIC_TOKEN_MAX_LEN];
+	sec_tag_t sec_tags[] = { SERVER_CERTIFICATE_TAG };
+	struct net_sockaddr_storage addr = { 0 };
+	uint8_t payload[100] = { 0x01 }; /* PING, then PADDING */
+	const size_t pn_len = 2;
+	const size_t tag_len = 16;
+	struct quic_long_header_info info;
+	struct quic_endpoint *listener;
+	struct quic_context *ctx;
+	atomic_val_t listener_ref;
+	atomic_val_t ctx_ref;
+	size_t pn_offset;
+	size_t ct_len = 0;
+	size_t token_len;
+	size_t len = 0;
+	int sock;
+	int ret;
+
+	zassert_true(net_ipaddr_parse(addr_str, strlen(addr_str), (struct net_sockaddr *)&addr),
+		     "Cannot parse %s", addr_str);
+
+	ret = net_addr_pton(NET_AF_INET, REMOTE_ADDR_IPV4, &src_addr.sin_addr);
+	zassert_ok(ret, "Cannot parse %s (%d)", REMOTE_ADDR_IPV4, ret);
+
+	ret = quic_build_address_token(QUIC_TOKEN_RETRY, (struct net_sockaddr *)&src_addr,
+				       dcid, sizeof(dcid), token, sizeof(token), &token_len);
+	zassert_ok(ret, "Cannot build a Retry token (%d)", ret);
+
+	/* The Initial packet of a client after a Retry, protected with the
+	 * client Initial keys of dcid (RFC 9001 ch. 5.2). It must decrypt:
+	 * the receive path frees a new connection whose first packet does
+	 * not, which would hide a connection started on the closing listener.
+	 */
+	zassert_true(quic_conn_init_setup(client, dcid, sizeof(dcid)),
+		     "Cannot set up the client Initial keys");
+
+	packet[len++] = 0xc0 | (pn_len - 1); /* Long header, Initial packet */
+	memcpy(&packet[len], version, sizeof(version));
+	len += sizeof(version);
+	packet[len++] = sizeof(dcid);
+	memcpy(&packet[len], dcid, sizeof(dcid));
+	len += sizeof(dcid);
+	packet[len++] = sizeof(scid);
+	memcpy(&packet[len], scid, sizeof(scid));
+	len += sizeof(scid);
+	packet[len++] = 0x40 | (token_len >> 8); /* Token length, 2 byte varint */
+	packet[len++] = token_len & 0xff;
+	memcpy(&packet[len], token, token_len);
+	len += token_len;
+	packet[len++] = 0x40 | ((pn_len + sizeof(payload) + tag_len) >> 8); /* Length */
+	packet[len++] = (pn_len + sizeof(payload) + tag_len) & 0xff;
+	pn_offset = len;
+	packet[len++] = 0x00; /* Packet number 0 */
+	packet[len++] = 0x00;
+
+	ret = quic_encrypt_payload(&client->crypto.initial.tx.pp, 0, packet, len,
+				   payload, sizeof(payload), &packet[len], sizeof(packet) - len,
+				   &ct_len);
+	zassert_ok(ret, "Cannot protect the payload (%d)", ret);
+	len += ct_len;
+
+	ret = quic_encrypt_header(packet, len, pn_offset, pn_len,
+				  client->crypto.initial.tx.hp.key_id,
+				  client->crypto.initial.tx.hp.cipher_algo);
+	zassert_ok(ret, "Cannot protect the header (%d)", ret);
+
+	quic_test_destroy_ciphers(&client->crypto.initial.tx);
+	quic_test_destroy_ciphers(&client->crypto.initial.rx);
+
+	ret = quic_parse_long_header(&info, packet, len);
+	zassert_ok(ret, "Long header parse failed (%d)", ret);
+
+	ctx = open_test_listener(&sock, addr_str);
+	listener = ctx->listen;
+	zassert_not_null(listener, "No listener");
+
+	ret = zsock_setsockopt(sock, ZSOCK_SOL_TLS, ZSOCK_TLS_SEC_TAG_LIST, sec_tags,
+			       sizeof(sec_tags));
+	zassert_ok(ret, "Cannot set the server certificate (%d)", -errno);
+
+	listener_ref = atomic_get(&listener->refcount);
+
+	/* The close of the listening socket has dropped the last context
+	 * reference but has not taken contexts_lock yet
+	 */
+	ctx_ref = atomic_get(&ctx->refcount);
+	atomic_set(&ctx->refcount, 0);
+
+	ret = process_long_header(listener, (struct net_sockaddr *)&src_addr,
+				  sizeof(src_addr), &info, 1200);
+
+	atomic_set(&ctx->refcount, ctx_ref);
+
+	zexpect_equal(ret, 1, "Initial packet on a closing listener not dropped (%d)", ret);
+	zexpect_equal(atomic_get(&listener->refcount), listener_ref,
+		      "A closing listener started a connection");
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+
+	/* Nothing holds the listener after the close, so its address is free */
+	sock = quic_connection_open(NULL, (struct net_sockaddr *)&addr);
+	zexpect_true(sock >= 0, "Cannot listen on %s again after the close (%d)", addr_str, sock);
+
+	if (sock >= 0) {
+		ret = quic_connection_close(sock);
+		zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+	}
+}
+
 ZTEST(net_socket_quic, test_536_timeout_drops_the_list_reference_once)
 {
 	struct net_sockaddr_in remote = {
@@ -8920,6 +9670,393 @@ ZTEST(net_socket_quic, test_536_timeout_drops_the_list_reference_once)
 
 	/* Let the receive path go */
 	quic_test_endpoint_unref(ep);
+}
+
+ZTEST(net_socket_quic, test_501_idle_timer_restarts_on_first_send_after_receive)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	int64_t stale = k_uptime_get() - 5000;
+	uint64_t pn = 0;
+
+	/* A packet from the peer was processed a while ago */
+	quic_endpoint_restart_idle_timer(ep);
+	ep->idle.last_rx_time = stale;
+
+	/* A packet that does not ask for an acknowledgment is no activity */
+	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_APPLICATION, pn++, 50, false,
+				     false, 0);
+	zexpect_equal(ep->idle.last_rx_time, stale,
+		      "Idle timer restarted by a packet that is not ack-eliciting");
+
+	/* The first ack-eliciting packet after the receive restarts it */
+	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_APPLICATION, pn++, 100, true,
+				     false, 0);
+	zexpect_true(ep->idle.last_rx_time > stale,
+		     "Idle timer not restarted by the first ack-eliciting packet");
+
+	/* Further ones do not, or sending alone would keep the connection
+	 * from ever timing out.
+	 */
+	ep->idle.last_rx_time = stale;
+	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_APPLICATION, pn++, 100, true,
+				     false, 0);
+	zexpect_equal(ep->idle.last_rx_time, stale,
+		      "Idle timer restarted again without a packet from the peer");
+
+	/* After the next packet from the peer the same applies anew */
+	quic_endpoint_restart_idle_timer(ep);
+	ep->idle.last_rx_time = stale;
+	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_APPLICATION, pn++, 100, true,
+				     false, 0);
+	zexpect_true(ep->idle.last_rx_time > stale,
+		     "Idle timer not restarted by the first send after a receive");
+
+	k_work_cancel_delayable(&ep->recovery.pto_work);
+}
+
+ZTEST(net_socket_quic, test_513_idle_timeout_negotiation)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint64_t floor_ms;
+
+	/* RFC 9000 ch. 10.1: the minimum of the two values, or the sole
+	 * advertised one when only one side advertises a timeout.
+	 */
+	ep->idle.local_max_idle_timeout_ms = 30000;
+	ep->peer_params.max_idle_timeout = 0;
+	quic_endpoint_negotiate_idle_timeout(ep);
+	zexpect_equal(ep->idle.negotiated_timeout_ms, 30000, "Only ours: %" PRIu64,
+		      ep->idle.negotiated_timeout_ms);
+
+	ep->idle.local_max_idle_timeout_ms = 0;
+	ep->peer_params.max_idle_timeout = 20000;
+	quic_endpoint_negotiate_idle_timeout(ep);
+	zexpect_equal(ep->idle.negotiated_timeout_ms, 20000, "Only the peer's: %" PRIu64,
+		      ep->idle.negotiated_timeout_ms);
+	zexpect_false(ep->idle.idle_timeout_disabled, "Idle timeout disabled");
+
+	ep->idle.local_max_idle_timeout_ms = 30000;
+	quic_endpoint_negotiate_idle_timeout(ep);
+	zexpect_equal(ep->idle.negotiated_timeout_ms, 20000, "Both: %" PRIu64,
+		      ep->idle.negotiated_timeout_ms);
+
+	ep->idle.local_max_idle_timeout_ms = 0;
+	ep->peer_params.max_idle_timeout = 0;
+	quic_endpoint_negotiate_idle_timeout(ep);
+	zexpect_true(ep->idle.idle_timeout_disabled, "Idle timeout not disabled");
+
+	/* At least three times the PTO period, whatever was negotiated */
+	floor_ms = 3U * (ep->recovery.smoothed_rtt / 1000U +
+			 MAX(4U * (ep->recovery.rtt_var / 1000U), 1U) + QUIC_MAX_ACK_DELAY_MS);
+	ep->idle.negotiated_timeout_ms = 10;
+	zexpect_equal(quic_endpoint_idle_timeout_ms(ep), (int64_t)floor_ms,
+		      "Idle timeout %" PRId64 " ms below three PTOs (%" PRIu64 " ms)",
+		      quic_endpoint_idle_timeout_ms(ep), floor_ms);
+
+	ep->idle.negotiated_timeout_ms = floor_ms + 1000U;
+	zexpect_equal(quic_endpoint_idle_timeout_ms(ep), (int64_t)(floor_ms + 1000U),
+		      "A longer negotiated idle timeout was not kept");
+}
+
+ZTEST(net_socket_quic, test_522_idle_timeout_floor_follows_rtt)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_ack_range range = { .start = 0, .end = 0 };
+	struct quic_sent_pkt_info *sent = NULL;
+	uint64_t floor_ms;
+
+	/* Acknowledge a packet 100 ms after it was sent. The ACK path takes no
+	 * RTT sample from a packet sent at uptime 0, so let time pass first.
+	 */
+	k_msleep(100);
+	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_APPLICATION, 0, 100, true,
+				     false, 0);
+
+	ARRAY_FOR_EACH(ep->recovery.sent_pkts[2], i) {
+		if (ep->recovery.sent_pkts[2][i].in_flight) {
+			sent = &ep->recovery.sent_pkts[2][i];
+		}
+	}
+
+	zassert_not_null(sent, "Sent packet not recorded");
+
+	k_msleep(100);
+	quic_recovery_on_ack_received(ep, QUIC_SECRET_LEVEL_APPLICATION, &range, 1, 0);
+	k_work_cancel_delayable(&ep->recovery.pto_work);
+
+	zexpect_true(ep->recovery.rtt_initialized && ep->recovery.smoothed_rtt >= 100000U,
+		     "RTT sample not taken: %" PRIu64, ep->recovery.smoothed_rtt);
+
+	/* The idle timeout check reads the floor stored with the idle state,
+	 * so the ACK path has to update it with the RTT estimate.
+	 */
+	floor_ms = 3U * (ep->recovery.smoothed_rtt / 1000U +
+			 MAX(4U * (ep->recovery.rtt_var / 1000U), 1U) + QUIC_MAX_ACK_DELAY_MS);
+	ep->idle.negotiated_timeout_ms = 10;
+	zexpect_equal(quic_endpoint_idle_timeout_ms(ep), (int64_t)floor_ms,
+		      "Idle timeout %" PRId64 " ms, not three PTOs after the RTT sample (%" PRIu64
+		      " ms)", quic_endpoint_idle_timeout_ms(ep), floor_ms);
+}
+
+ZTEST(net_socket_quic, test_561_idle_period_starts_before_the_timeout_is_enabled)
+{
+	struct net_sockaddr_in remote = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(4433),
+		.sin_addr = { { { 192, 0, 2, 4 } } },
+	};
+	struct quic_endpoint *tx_ep = reset_test_ep(&test_ep_a);
+	int64_t stale = k_uptime_get() - 100000;
+	struct quic_endpoint *ep;
+	struct quic_context *ctx;
+	int sock;
+	int ret;
+
+	/* With our own value 0 the idle timeout is disabled until the peer's
+	 * transport parameters are processed. A packet sent before that
+	 * starts the idle period all the same.
+	 */
+	tx_ep->idle.idle_timeout_disabled = true;
+	quic_endpoint_restart_idle_timer(tx_ep);
+	tx_ep->idle.last_rx_time = stale;
+	quic_recovery_on_packet_sent(tx_ep, QUIC_SECRET_LEVEL_APPLICATION, 0, 100, true,
+				     false, 0);
+	k_work_cancel_delayable(&tx_ep->recovery.pto_work);
+	zexpect_true(tx_ep->idle.last_rx_time > stale,
+		     "Idle timer not restarted by a send while the timeout was disabled");
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54397");
+
+	/* A client endpoint on a context, held also by the receive path */
+	ep = quic_test_endpoint_alloc();
+	zassert_not_null(ep, "Cannot allocate an endpoint");
+	ep->is_server = false;
+	ep->handshake.completed = true;
+	ep->sock = zsock_socket(NET_AF_INET, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+	zassert_true(ep->sock >= 0, "Cannot create a socket (%d)", errno);
+	memcpy(&ep->remote_addr, &remote, sizeof(remote));
+	atomic_inc(&ep->refcount);
+	sys_slist_append(&ctx->endpoints, &ep->node);
+
+	/* Our own value is 0 and the connection started long ago */
+	ep->idle.local_max_idle_timeout_ms = 0;
+	ep->idle.idle_timeout_disabled = true;
+	ep->idle.negotiated_timeout_ms = 0;
+	ep->idle.pto_floor_ms = 0;
+	ep->idle.last_rx_time = stale;
+
+	/* The packet with the peer's transport parameters restarts the idle
+	 * timer before the timeout is negotiated from them.
+	 */
+	quic_endpoint_restart_idle_timer(ep);
+	zexpect_true(ep->idle.last_rx_time > stale,
+		     "Idle timer not restarted while the timeout was disabled");
+
+	ep->peer_params.max_idle_timeout = 20000;
+	quic_endpoint_negotiate_idle_timeout(ep);
+	zexpect_false(ep->idle.idle_timeout_disabled, "Idle timeout still disabled");
+
+	/* The idle period counts from that packet, not from the start */
+	quic_test_check_idle_timeouts();
+	zexpect_false(ep->list_ref_dropped, "The handshake was counted as idle time");
+
+	/* The teardown unlinks the endpoint and drops the list reference */
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+	zexpect_equal(atomic_get(&ep->refcount), 1,
+		      "The teardown did not drop the list reference alone");
+
+	/* Let the receive path go */
+	quic_test_endpoint_unref(ep);
+}
+
+ZTEST(net_socket_quic, test_562_local_idle_timeout_is_the_advertised_one)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint64_t advertised_ms = CONFIG_QUIC_MAX_IDLE_TIMEOUT;
+
+	/* The transport parameters advertise CONFIG_QUIC_MAX_IDLE_TIMEOUT, so
+	 * the negotiation has to start from the same value.
+	 */
+	quic_endpoint_init_idle_timeout(ep);
+	zexpect_equal(ep->idle.local_max_idle_timeout_ms, advertised_ms,
+		      "Own idle timeout %" PRIu64 " ms, advertised %" PRIu64 " ms",
+		      ep->idle.local_max_idle_timeout_ms, advertised_ms);
+	zexpect_equal(ep->idle.idle_timeout_disabled, advertised_ms == 0U,
+		      "Idle timeout disabled %d with %" PRIu64 " ms advertised",
+		      ep->idle.idle_timeout_disabled, advertised_ms);
+}
+
+ZTEST(net_socket_quic, test_582_client_connection_idle_timeout)
+{
+	struct net_sockaddr_in remote = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(54441),
+		.sin_addr = { { { 192, 0, 2, 2 } } },
+	};
+	struct quic_endpoint *ep;
+	int64_t start;
+	int sock;
+	int ret;
+
+	/* A device with client connections only: no server connection has
+	 * started the idle timeout check
+	 */
+	quic_test_stop_idle_timeout_checker();
+
+	sock = quic_connection_open((struct net_sockaddr *)&remote,
+				    (struct net_sockaddr *)&local_addr_ipv4);
+	zassert_true(sock >= 0, "Failed to open QUIC connection (%d)", sock);
+
+	/* Hold the endpoint as the receive path would, so that it can be
+	 * looked at after the timeout drops the list reference
+	 */
+	ep = quic_test_sock_endpoint(sock);
+	atomic_inc(&ep->refcount);
+
+	/* The handshake is done and its last packet came from the peer,
+	 * which then goes silent. Leave out the PTO floor to keep the
+	 * negotiated 100 ms as the idle timeout.
+	 */
+	ep->handshake.completed = true;
+	ep->idle.local_max_idle_timeout_ms = 100;
+	ep->peer_params.max_idle_timeout = 200;
+	ep->idle.pto_floor_ms = 0;
+
+	/* The check skips an idle period that starts at uptime 0 */
+	k_msleep(10);
+	quic_endpoint_restart_idle_timer(ep);
+	start = k_uptime_get();
+	quic_endpoint_negotiate_idle_timeout(ep);
+
+	k_msleep(50);
+	zexpect_false(ep->list_ref_dropped, "Closed before the idle timeout");
+
+	/* RFC 9000 ch. 10.1: closed once idle for longer than the minimum of
+	 * the advertised values
+	 */
+	while (!ep->list_ref_dropped && k_uptime_get() - start < 1000) {
+		k_msleep(10);
+	}
+
+	zexpect_true(ep->list_ref_dropped,
+		     "Client connection still open %" PRId64 " ms into a 100 ms idle timeout",
+		     k_uptime_get() - start);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+
+	/* Let the receive path go */
+	quic_test_endpoint_unref(ep);
+}
+
+ZTEST(net_socket_quic, test_586_client_without_streams_has_no_handshake_timeout)
+{
+	struct net_sockaddr_in remote = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(54441),
+		.sin_addr = { { { 192, 0, 2, 2 } } },
+	};
+	struct quic_endpoint *ep;
+	int sock;
+	int ret;
+
+	sock = quic_connection_open((struct net_sockaddr *)&remote,
+				    (struct net_sockaddr *)&local_addr_ipv4);
+	zassert_true(sock >= 0, "Failed to open QUIC connection (%d)", sock);
+
+	/* Hold the endpoint as the receive path would, so that it can be
+	 * looked at if the check drops the list reference
+	 */
+	ep = quic_test_sock_endpoint(sock);
+	atomic_inc(&ep->refcount);
+
+	/* No stream has been opened, so the client has not started its
+	 * handshake. Let more than a short handshake timeout pass with the
+	 * check running.
+	 */
+	ep->handshake.timeout_ms = 50;
+	quic_test_check_idle_timeouts();
+	k_msleep(100);
+	quic_test_check_idle_timeouts();
+
+	zexpect_false(ep->list_ref_dropped,
+		      "Handshake timeout for a client that has not started its handshake");
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+
+	/* Let the receive path go */
+	quic_test_endpoint_unref(ep);
+}
+
+static int client_handshake_open_ret;
+
+static void client_handshake_open_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	client_handshake_open_ret = quic_stream_open(POINTER_TO_INT(p1), QUIC_STREAM_CLIENT,
+						     QUIC_STREAM_BIDIRECTIONAL, 0);
+}
+
+ZTEST(net_socket_quic, test_585_client_handshake_starts_the_timeout_check)
+{
+	static K_THREAD_STACK_DEFINE(open_thread_stack, 16384);
+	static struct k_thread open_thread_data;
+	struct net_sockaddr_in remote = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(54441),
+		.sin_addr = { { { 192, 0, 2, 2 } } },
+	};
+	struct quic_endpoint *ep;
+	bool pending = false;
+	k_tid_t tid;
+	int sock;
+	int ret;
+
+	/* A device with client connections only: no server connection has
+	 * started the idle timeout check
+	 */
+	quic_test_stop_idle_timeout_checker();
+	zassert_false(quic_test_idle_timeout_checker_is_pending(),
+		      "Idle timeout check still scheduled");
+
+	sock = quic_connection_open((struct net_sockaddr *)&remote,
+				    (struct net_sockaddr *)&local_addr_ipv4);
+	zassert_true(sock >= 0, "Failed to open QUIC connection (%d)", sock);
+	ep = quic_test_sock_endpoint(sock);
+
+	/* The first stream open sends the first Initial and waits for the
+	 * handshake. Nothing listens at the remote address, so the peer
+	 * never answers.
+	 */
+	client_handshake_open_ret = 0;
+	tid = k_thread_create(&open_thread_data, open_thread_stack,
+			      K_THREAD_STACK_SIZEOF(open_thread_stack),
+			      client_handshake_open_thread, INT_TO_POINTER(sock), NULL, NULL,
+			      K_PRIO_PREEMPT(5), 0, K_NO_WAIT);
+
+	/* The handshake timeout counts from the first Initial, so the check
+	 * that enforces it has to run from then on
+	 */
+	for (int i = 0; i < 100 && !pending; i++) {
+		k_msleep(10);
+		pending = quic_test_idle_timeout_checker_is_pending();
+	}
+
+	zexpect_true(pending, "No timeout check for the handshake of a client connection");
+
+	/* Fail the handshake to let the stream open return */
+	k_sem_give(&ep->handshake.sem);
+	ret = k_thread_join(tid, K_MSEC(5000));
+	zassert_ok(ret, "Stream open did not return (%d)", ret);
+	zexpect_equal(client_handshake_open_ret, -ECONNREFUSED,
+		      "Stream open returned %d", client_handshake_open_ret);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
 }
 
 ZTEST(net_socket_quic, test_488_token_replay_entry_survives_the_expiry_second)
@@ -9864,6 +11001,220 @@ ZTEST(net_socket_quic, test_557_close_frame_before_handshake_is_transport_close)
 			  "Converted close mismatch");
 }
 
+ZTEST(net_socket_quic, test_564_connection_close_levels)
+{
+	static const struct {
+		bool initial;
+		bool handshake;
+		bool application;
+		bool confirmed;
+		size_t count;
+		enum quic_secret_level levels[QUIC_CLOSE_LEVELS_MAX];
+	} cases[] = {
+		/* Only the Initial keys */
+		{ true, false, false, false, 1, { QUIC_SECRET_LEVEL_INITIAL } },
+		/* A server before confirmation, with all keys */
+		{ true, true, true, false, 3,
+		  { QUIC_SECRET_LEVEL_APPLICATION, QUIC_SECRET_LEVEL_HANDSHAKE,
+		    QUIC_SECRET_LEVEL_INITIAL } },
+		/* A client before confirmation, Initial keys discarded */
+		{ false, true, true, false, 2,
+		  { QUIC_SECRET_LEVEL_APPLICATION, QUIC_SECRET_LEVEL_HANDSHAKE } },
+		/* Confirmed: 1-RTT only, even with lower keys still there */
+		{ true, true, true, true, 1, { QUIC_SECRET_LEVEL_APPLICATION } },
+		/* No keys at all */
+		{ false, false, false, false, 0, { 0 } },
+	};
+
+	/* RFC 9000 ch. 10.2.3: 1-RTT only after confirmation, before it also
+	 * Handshake and Initial.
+	 */
+	ARRAY_FOR_EACH(cases, i) {
+		struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+		enum quic_secret_level levels[QUIC_CLOSE_LEVELS_MAX];
+		size_t count;
+
+		ep->crypto.initial.initialized = cases[i].initial;
+		ep->crypto.handshake.initialized = cases[i].handshake;
+		ep->crypto.application.initialized = cases[i].application;
+		ep->handshake_confirmed = cases[i].confirmed;
+
+		count = quic_close_levels(ep, levels);
+		zexpect_equal(count, cases[i].count, "Case %zu: %zu levels, expected %zu", i,
+			      count, cases[i].count);
+
+		for (size_t j = 0; j < MIN(count, cases[i].count); j++) {
+			zexpect_equal(levels[j], cases[i].levels[j],
+				      "Case %zu: level %zu is %d, expected %d", i, j, levels[j],
+				      cases[i].levels[j]);
+		}
+	}
+}
+
+ZTEST(net_socket_quic, test_576_connection_close_sent_at_each_level)
+{
+	static const uint8_t secret[32] = {
+		0x5e, 0x21, 0x9a, 0x0c, 0x73, 0xd4, 0x18, 0xb6,
+		0x2f, 0x8e, 0x45, 0xc1, 0x97, 0x3a, 0x6d, 0xf0,
+		0x0b, 0x64, 0xe8, 0x52, 0xaf, 0x1d, 0x39, 0xc7,
+		0x80, 0x4c, 0xd2, 0x16, 0x6b, 0xfe, 0x27, 0x93,
+	};
+	static const struct {
+		bool is_server;
+		bool initial;
+		bool confirmed;
+		uint32_t app_tx;
+		uint32_t handshake_tx;
+		uint32_t initial_tx;
+	} cases[] = {
+		/* A client that has sent a Handshake packet: no Initial keys */
+		{ false, false, false, 1, 1, 0 },
+		/* A client that has not sent a Handshake packet yet: the close
+		 * at the Handshake level discards the Initial keys
+		 */
+		{ false, true, false, 1, 1, 0 },
+		/* A server before confirmation */
+		{ true, true, false, 1, 1, 1 },
+		/* After confirmation, 1-RTT only */
+		{ true, true, true, 1, 0, 0 },
+	};
+	struct net_sockaddr_in local = {
+		.sin_family = NET_AF_INET,
+		.sin_addr = { { { 127, 0, 0, 1 } } },
+	};
+	struct net_sockaddr_in remote = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(54431),
+		.sin_addr = { { { 127, 0, 0, 1 } } },
+	};
+
+	/* RFC 9000 ch. 10.2.3: before confirmation a close goes in both
+	 * Handshake and 1-RTT packets, from a server also in an Initial
+	 * packet; after it in a 1-RTT packet only.
+	 */
+	ARRAY_FOR_EACH(cases, i) {
+		struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+		struct quic_crypto_context *levels[] = {
+			&ep->crypto.application, &ep->crypto.handshake, &ep->crypto.initial,
+		};
+		int ret;
+
+		ep->is_server = cases[i].is_server;
+		ep->handshake_confirmed = cases[i].confirmed;
+		memcpy(&ep->remote_addr, &remote, sizeof(remote));
+		ep->sock = zsock_socket(NET_AF_INET, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+		zassert_true(ep->sock >= 0, "Cannot create a socket (%d)", errno);
+		ret = zsock_bind(ep->sock, (struct net_sockaddr *)&local, sizeof(local));
+		zassert_ok(ret, "Cannot bind the socket (%d)", -errno);
+
+		ARRAY_FOR_EACH(levels, j) {
+			if (levels[j] == &ep->crypto.initial && !cases[i].initial) {
+				ep->crypto.initial.discarded = true;
+				continue;
+			}
+
+			zassert_true(quic_setup_ciphers_ex(&levels[j]->tx, PSA_ALG_SHA_256,
+							   QUIC_CIPHER_AES_128_GCM, secret,
+							   sizeof(secret)),
+				     "Case %zu: cannot set up TX ciphers", i);
+			levels[j]->initialized = true;
+		}
+
+		ret = quic_endpoint_send_close(ep, QUIC_FRAME_TYPE_CONNECTION_CLOSE_TRANSPORT,
+					       QUIC_ERROR_NO_ERROR, 0, NULL);
+		zexpect_ok(ret, "Case %zu: close failed (%d)", i, ret);
+
+		zexpect_equal(ep->stats.valid_tx, cases[i].app_tx,
+			      "Case %zu: %u 1-RTT packets, expected %u", i, ep->stats.valid_tx,
+			      cases[i].app_tx);
+		zexpect_equal(ep->stats.handshake_resp_tx, cases[i].handshake_tx,
+			      "Case %zu: %u Handshake packets, expected %u", i,
+			      ep->stats.handshake_resp_tx, cases[i].handshake_tx);
+		zexpect_equal(ep->stats.handshake_init_tx, cases[i].initial_tx,
+			      "Case %zu: %u Initial packets, expected %u", i,
+			      ep->stats.handshake_init_tx, cases[i].initial_tx);
+		zexpect_equal(ep->stats.drop_tx, 0, "Case %zu: %u packets dropped", i,
+			      ep->stats.drop_tx);
+
+		ARRAY_FOR_EACH(levels, j) {
+			quic_test_destroy_ciphers(&levels[j]->tx);
+		}
+
+		zsock_close(ep->sock);
+		ep->sock = -1;
+	}
+
+	k_work_cancel_delayable(&test_ep_a.recovery.pto_work);
+}
+
+static void discard_handshake_keys_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	quic_endpoint_discard_keys(p1, QUIC_SECRET_LEVEL_HANDSHAKE);
+}
+
+ZTEST(net_socket_quic, test_581_key_discard_waits_for_a_send)
+{
+	static const uint8_t secret[32] = {
+		0x3c, 0x91, 0x0e, 0x6a, 0xd7, 0x25, 0xb8, 0x4f,
+		0x72, 0x1d, 0xe3, 0x58, 0xa6, 0x0b, 0xc4, 0x39,
+		0x8d, 0x60, 0xf2, 0x17, 0x4b, 0xae, 0x05, 0xd9,
+		0x26, 0x7e, 0x93, 0xc1, 0x5a, 0x0f, 0xb4, 0x68,
+	};
+	static const uint8_t header[] = { 0xe0, 0x00, 0x00, 0x00, 0x01 };
+	static const uint8_t payload[] = { QUIC_FRAME_TYPE_CONNECTION_CLOSE_TRANSPORT, 0, 0, 0 };
+	static struct k_thread discard_thread_data;
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint8_t ciphertext[sizeof(payload) + QUIC_AEAD_TAG_LEN];
+	size_t ciphertext_len;
+	k_tid_t tid;
+	int ret;
+
+	static K_THREAD_STACK_DEFINE(discard_thread_stack, TX_STRESS_THREAD_STACK);
+
+	zassert_true(quic_setup_ciphers_ex(&ep->crypto.handshake.tx, PSA_ALG_SHA_256,
+					   QUIC_CIPHER_AES_128_GCM, secret, sizeof(secret)),
+		     "Cannot set up TX ciphers");
+	ep->crypto.handshake.initialized = true;
+
+	/* A send checks that the keys of its level are there and encrypts
+	 * with them under send_lock, here from the test thread. The RX
+	 * thread discarding those keys in the meantime has to wait until the
+	 * send is done.
+	 */
+	k_mutex_lock(&ep->send_lock, K_FOREVER);
+	zassert_false(ep->crypto.handshake.discarded, "Handshake keys discarded already");
+	zassert_true(ep->crypto.handshake.initialized, "No Handshake keys");
+
+	tid = k_thread_create(&discard_thread_data, discard_thread_stack,
+			      K_THREAD_STACK_SIZEOF(discard_thread_stack),
+			      discard_handshake_keys_thread, ep, NULL, NULL,
+			      K_PRIO_PREEMPT(5), 0, K_NO_WAIT);
+
+	/* Let the discarding thread run as far as it can */
+	k_msleep(100);
+
+	zexpect_false(ep->crypto.handshake.discarded,
+		      "Handshake keys discarded while a send held send_lock");
+	ret = quic_encrypt_payload(&ep->crypto.handshake.tx.pp, 0, header, sizeof(header),
+				   payload, sizeof(payload), ciphertext, sizeof(ciphertext),
+				   &ciphertext_len);
+	zexpect_ok(ret, "Cannot encrypt with keys checked under send_lock (%d)", ret);
+
+	k_mutex_unlock(&ep->send_lock);
+
+	ret = k_thread_join(tid, K_MSEC(5000));
+	zassert_ok(ret, "Discarding thread did not finish (%d)", ret);
+
+	zexpect_true(ep->crypto.handshake.discarded, "Handshake keys not discarded");
+	zexpect_false(ep->crypto.handshake.tx.pp.initialized, "Handshake key not destroyed");
+
+	quic_test_destroy_ciphers(&ep->crypto.handshake.tx);
+	k_work_cancel_delayable(&ep->recovery.pto_work);
+}
+
 /* Wait for a CONNECTION_CLOSE from the peer and read it */
 static void wait_for_peer_close(int fd, struct quic_peer_close *close)
 {
@@ -10246,6 +11597,473 @@ ZTEST(net_socket_quic, test_555_stream_open_honours_peer_stream_limit)
 	zassert_ok(ret, "Failed to close the client stream (%d)", -errno);
 
 	reset_test_disconnect(&peers);
+}
+
+ZTEST(net_socket_quic, test_566_stop_sending_stops_only_the_sending_part)
+{
+	const uint8_t data[] = "sent after the stop";
+	struct reset_test_peers peers;
+	struct quic_stream *stream;
+	struct zsock_pollfd pfd;
+	uint8_t buf[32];
+	int ret;
+
+	reset_test_connect(&peers, "127.0.0.1:54366", "127.0.0.1:19966");
+
+	/* The server asks the client to stop sending */
+	ret = zsock_shutdown(peers.server_stream, ZSOCK_SHUT_RD);
+	zassert_ok(ret, "Failed to shut the read half down (%d)", -errno);
+
+	stream = zvfs_get_fd_obj(peers.client_stream, NULL, 0);
+	zassert_not_null(stream, "No stream behind fd %d", peers.client_stream);
+
+	for (int i = 0; i < 100 && !stream->tx_reset; i++) {
+		k_msleep(10);
+	}
+
+	zassert_true(stream->tx_reset, "The client stream was not asked to stop sending");
+
+	/* The sending part of the client stream is done: a send fails, and
+	 * poll() reports that it does not block.
+	 */
+	wait_for_revents(peers.client_stream, ZSOCK_POLLOUT, "the stream to be writable");
+	ret = zsock_send(peers.client_stream, data, sizeof(data), 0);
+	zassert_equal(ret, -1, "send() on a stopped stream returned %d", ret);
+	zassert_equal(errno, EPIPE, "send() on a stopped stream set errno to %d", errno);
+
+	/* The receiving part is not: nothing is there to read yet, and what
+	 * the server sends afterwards is read (RFC 9000 ch. 3.5).
+	 */
+	pfd.fd = peers.client_stream;
+	pfd.events = ZSOCK_POLLIN;
+	pfd.revents = 0;
+	ret = zsock_poll(&pfd, 1, 0);
+	zassert_equal(ret, 0, "A stopped stream reads as ended (revents 0x%x)", pfd.revents);
+
+	ret = quic_test_send_all(peers.server_stream, data, sizeof(data));
+	zassert_ok(ret, "Failed to send on the server stream (%d)", ret);
+
+	wait_for_revents(peers.client_stream, ZSOCK_POLLIN, "the data");
+	ret = zsock_recv(peers.client_stream, buf, sizeof(buf), 0);
+	zassert_equal(ret, sizeof(data), "Received %d bytes after the stop (%d)", ret, errno);
+	zassert_mem_equal(buf, data, sizeof(data), "Wrong data after the stop");
+
+	/* It ends when the server ends the stream */
+	ret = zsock_close(peers.server_stream);
+	zassert_ok(ret, "Failed to close the server stream (%d)", -errno);
+
+	wait_for_revents(peers.client_stream, ZSOCK_POLLIN, "the end of the stream");
+	ret = zsock_recv(peers.client_stream, buf, sizeof(buf), 0);
+	zassert_equal(ret, 0, "Expected the end of the stream, got %d (%d)", ret, errno);
+
+	ret = zsock_close(peers.client_stream);
+	zassert_ok(ret, "Failed to close the client stream (%d)", -errno);
+
+	ret = quic_connection_close(peers.server_conn);
+	zassert_ok(ret, "Failed to close the server connection (%d)", ret);
+	ret = quic_connection_close(peers.client_sock);
+	zassert_ok(ret, "Failed to close the client connection (%d)", ret);
+	ret = quic_connection_close(peers.server_sock);
+	zassert_ok(ret, "Failed to close the server socket (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_567_handshake_payloads_that_ask_for_an_ack)
+{
+	static const uint8_t crypto[] = {
+		QUIC_FRAME_TYPE_CRYPTO, 0x00, 0x01, 0xaa,
+	};
+	static const uint8_t padded_ping[] = {
+		QUIC_FRAME_TYPE_PADDING, QUIC_FRAME_TYPE_PADDING, QUIC_FRAME_TYPE_PING,
+	};
+	static const uint8_t padding[] = {
+		QUIC_FRAME_TYPE_PADDING, QUIC_FRAME_TYPE_PADDING,
+	};
+	static const uint8_t ack[] = {
+		QUIC_FRAME_TYPE_ACK, 0x05, 0x00, 0x00, 0x00,
+	};
+	/* Two further ranges, each a gap and a length */
+	static const uint8_t ack_then_crypto[] = {
+		QUIC_FRAME_TYPE_ACK, 0x09, 0x00, 0x02, 0x00, 0x01, 0x00, 0x01, 0x00,
+		QUIC_FRAME_TYPE_CRYPTO, 0x00, 0x01, 0xaa,
+	};
+	/* One further range and the three ECN counts, one of them two bytes */
+	static const uint8_t ack_ecn_then_ping[] = {
+		QUIC_FRAME_TYPE_ACK_ECN, 0x09, 0x00, 0x01, 0x00, 0x01, 0x00,
+		0x00, 0x40, 0x01, 0x00,
+		QUIC_FRAME_TYPE_PING,
+	};
+	static const uint8_t ack_ecn[] = {
+		QUIC_FRAME_TYPE_ACK_ECN, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	};
+	static const uint8_t close[] = {
+		QUIC_FRAME_TYPE_CONNECTION_CLOSE_TRANSPORT, 0x0a, 0x00, 0x00,
+	};
+	/* The range count says more than the payload holds */
+	static const uint8_t short_ack[] = {
+		QUIC_FRAME_TYPE_ACK, 0x05, 0x00, 0x04, 0x00, 0x01,
+	};
+
+	zexpect_true(quic_handshake_payload_is_ack_eliciting(crypto, sizeof(crypto)),
+		     "CRYPTO asks for an acknowledgment");
+	zexpect_true(quic_handshake_payload_is_ack_eliciting(padded_ping, sizeof(padded_ping)),
+		     "PING after PADDING asks for an acknowledgment");
+	zexpect_true(quic_handshake_payload_is_ack_eliciting(ack_then_crypto,
+							     sizeof(ack_then_crypto)),
+		     "CRYPTO after an ACK asks for an acknowledgment");
+	zexpect_true(quic_handshake_payload_is_ack_eliciting(ack_ecn_then_ping,
+							     sizeof(ack_ecn_then_ping)),
+		     "PING after an ACK with ECN counts asks for an acknowledgment");
+
+	zexpect_false(quic_handshake_payload_is_ack_eliciting(padding, sizeof(padding)),
+		      "PADDING asks for no acknowledgment");
+	zexpect_false(quic_handshake_payload_is_ack_eliciting(ack, sizeof(ack)),
+		      "An ACK asks for no acknowledgment");
+	zexpect_false(quic_handshake_payload_is_ack_eliciting(ack_ecn, sizeof(ack_ecn)),
+		      "An ACK with ECN counts asks for no acknowledgment");
+	zexpect_false(quic_handshake_payload_is_ack_eliciting(close, sizeof(close)),
+		      "CONNECTION_CLOSE asks for no acknowledgment");
+	zexpect_false(quic_handshake_payload_is_ack_eliciting(short_ack, sizeof(short_ack)),
+		      "An ACK that is cut short asks for no acknowledgment");
+	zexpect_false(quic_handshake_payload_is_ack_eliciting(crypto, 0),
+		      "An empty payload asks for no acknowledgment");
+}
+
+ZTEST(net_socket_quic, test_574_handshake_ack_rides_on_a_reply)
+{
+	static const uint8_t ack_of_5[] = {
+		QUIC_FRAME_TYPE_ACK, 0x05, 0x00, 0x00, 0x00,
+	};
+	/* Packet number 300 takes two bytes */
+	static const uint8_t ack_of_300[] = {
+		QUIC_FRAME_TYPE_ACK, 0x41, 0x2c, 0x00, 0x00, 0x00,
+	};
+	static const uint8_t tls_data[] = { 0x01, 0x02, 0x03, 0x04 };
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint8_t buf[16];
+	size_t len;
+	int ret;
+
+	len = quic_take_handshake_ack(ep, QUIC_SECRET_LEVEL_INITIAL, buf, sizeof(buf));
+	zassert_equal(len, 0, "An acknowledgment was written with none pending (%zu)", len);
+
+	/* A pending acknowledgment is written once, at its own level */
+	ep->handshake_ack[QUIC_SECRET_LEVEL_INITIAL].pkt_num = 5;
+	ep->handshake_ack[QUIC_SECRET_LEVEL_INITIAL].pending = true;
+
+	len = quic_take_handshake_ack(ep, QUIC_SECRET_LEVEL_HANDSHAKE, buf, sizeof(buf));
+	zassert_equal(len, 0, "An acknowledgment was written at another level (%zu)", len);
+
+	len = quic_take_handshake_ack(ep, QUIC_SECRET_LEVEL_INITIAL, buf, sizeof(buf));
+	zassert_equal(len, sizeof(ack_of_5), "Unexpected ACK frame length %zu", len);
+	zassert_mem_equal(buf, ack_of_5, sizeof(ack_of_5), "Unexpected ACK frame");
+
+	len = quic_take_handshake_ack(ep, QUIC_SECRET_LEVEL_INITIAL, buf, sizeof(buf));
+	zassert_equal(len, 0, "An acknowledgment was written twice (%zu)", len);
+
+	/* One that does not fit stays pending, for a packet of its own */
+	ep->handshake_ack[QUIC_SECRET_LEVEL_HANDSHAKE].pkt_num = 300;
+	ep->handshake_ack[QUIC_SECRET_LEVEL_HANDSHAKE].pending = true;
+
+	len = quic_take_handshake_ack(ep, QUIC_SECRET_LEVEL_HANDSHAKE, buf,
+				      sizeof(ack_of_300) - 1);
+	zassert_equal(len, 0, "An acknowledgment was written past the buffer (%zu)", len);
+	zassert_true(ep->handshake_ack[QUIC_SECRET_LEVEL_HANDSHAKE].pending,
+		     "An acknowledgment that did not fit was dropped");
+
+	len = quic_take_handshake_ack(ep, QUIC_SECRET_LEVEL_HANDSHAKE, buf, sizeof(buf));
+	zassert_equal(len, sizeof(ack_of_300), "Unexpected ACK frame length %zu", len);
+	zassert_mem_equal(buf, ack_of_300, sizeof(ack_of_300), "Unexpected ACK frame");
+
+	/* Packets with the 1-RTT keys are acknowledged on their own path */
+	len = quic_take_handshake_ack(ep, QUIC_SECRET_LEVEL_APPLICATION, buf, sizeof(buf));
+	zassert_equal(len, 0, "An acknowledgment was written at the 1-RTT level (%zu)", len);
+
+	/* A reply that cannot be sent, here for want of keys, does not take
+	 * the acknowledgment with it.
+	 */
+	ep->handshake_ack[QUIC_SECRET_LEVEL_INITIAL].pkt_num = 7;
+	ep->handshake_ack[QUIC_SECRET_LEVEL_INITIAL].pending = true;
+	ep->max_tx_payload_size = QUIC_DPLPMTUD_BASE_PLPMTU;
+
+	ret = quic_tls_send_callback(ep, QUIC_SECRET_LEVEL_INITIAL, tls_data, sizeof(tls_data));
+	zassert_true(ret < 0, "A reply without keys was sent (%d)", ret);
+	zassert_true(ep->handshake_ack[QUIC_SECRET_LEVEL_INITIAL].pending,
+		     "The acknowledgment was lost with a reply that was not sent");
+}
+
+ZTEST(net_socket_quic, test_568_handshake_packets_are_acknowledged)
+{
+	struct reset_test_peers peers;
+	struct quic_endpoint *client_ep;
+	struct quic_endpoint *server_ep;
+	int ret;
+
+	reset_test_connect(&peers, "127.0.0.1:54368", "127.0.0.1:19968");
+
+	client_ep = quic_test_sock_endpoint(peers.client_sock);
+	server_ep = quic_test_sock_endpoint(peers.server_conn);
+
+	/* The handshake itself takes one Handshake packet from the client,
+	 * its Finished. What it sent beyond that at this level is the
+	 * acknowledgment of the Handshake packets of the server that it had
+	 * nothing to answer with (RFC 9000 ch. 13.2.1).
+	 */
+	zexpect_true(client_ep->tx_pn.handshake >= 2,
+		     "The client acknowledged no Handshake packet (%" PRIu64 " sent)",
+		     client_ep->tx_pn.handshake);
+
+	/* The server answered the Initial packet of the client with its
+	 * ServerHello, which carries the acknowledgment: no packet of its
+	 * own was spent on it.
+	 */
+	zexpect_equal(server_ep->tx_pn.initial, 1,
+		      "The server sent %" PRIu64 " Initial packets", server_ep->tx_pn.initial);
+
+	ret = zsock_close(peers.client_stream);
+	zassert_ok(ret, "Failed to close the client stream (%d)", -errno);
+	ret = zsock_close(peers.server_stream);
+	zassert_ok(ret, "Failed to close the server stream (%d)", -errno);
+
+	ret = quic_connection_close(peers.server_conn);
+	zassert_ok(ret, "Failed to close the server connection (%d)", ret);
+	ret = quic_connection_close(peers.client_sock);
+	zassert_ok(ret, "Failed to close the client connection (%d)", ret);
+	ret = quic_connection_close(peers.server_sock);
+	zassert_ok(ret, "Failed to close the server socket (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_576_crypto_data_is_split_across_packets)
+{
+	const enum quic_secret_level level = QUIC_SECRET_LEVEL_APPLICATION;
+	/* A handshake message of a type that the receiver skips, and that
+	 * one packet does not hold.
+	 */
+	static uint8_t msg[1700];
+	static uint8_t rx_buffer[sizeof(test_ep_a.crypto.rx_buffer)];
+	struct reset_test_peers peers;
+	struct quic_endpoint *client_ep;
+	struct quic_endpoint *server_ep;
+	uint32_t offset;
+	uint64_t packets;
+	int ret;
+
+	reset_test_connect(&peers, "127.0.0.1:54376", "127.0.0.1:19976");
+
+	client_ep = quic_test_sock_endpoint(peers.client_sock);
+	server_ep = quic_test_sock_endpoint(peers.server_conn);
+
+	/* What the server sent after the handshake has reached the client */
+	for (int i = 0; i < 100; i++) {
+		if (client_ep->crypto.stream[level].rx_offset ==
+		    server_ep->crypto.stream[level].tx_offset) {
+			break;
+		}
+
+		k_msleep(10);
+	}
+
+	offset = server_ep->crypto.stream[level].tx_offset;
+	zassert_equal(client_ep->crypto.stream[level].rx_offset, offset,
+		      "The client is at offset %u of %u",
+		      client_ep->crypto.stream[level].rx_offset, offset);
+
+	packets = server_ep->tx_pn.application;
+	memcpy(rx_buffer, server_ep->crypto.rx_buffer, sizeof(rx_buffer));
+
+	memset(msg, 0xa5, sizeof(msg));
+	msg[0] = 0xfe;
+	sys_put_be24(sizeof(msg) - 4U, &msg[1]);
+
+	ret = quic_tls_send_callback(server_ep, level, msg, sizeof(msg));
+	zassert_ok(ret, "Failed to send the message (%d)", ret);
+
+	zexpect_equal(server_ep->crypto.stream[level].tx_offset, offset + sizeof(msg),
+		      "The server is at offset %u", server_ep->crypto.stream[level].tx_offset);
+	zexpect_true(server_ep->tx_pn.application - packets >= 2,
+		     "The message went out in %" PRIu64 " packets",
+		     server_ep->tx_pn.application - packets);
+	zexpect_mem_equal(server_ep->crypto.rx_buffer, rx_buffer, sizeof(rx_buffer),
+			  "The message was written past the TX buffer");
+
+	/* The client has put the parts together again */
+	for (int i = 0; i < 100; i++) {
+		if (client_ep->crypto.stream[level].rx_offset == offset + sizeof(msg)) {
+			break;
+		}
+
+		k_msleep(10);
+	}
+
+	zexpect_equal(client_ep->crypto.stream[level].rx_offset, offset + sizeof(msg),
+		      "The client is at offset %u", client_ep->crypto.stream[level].rx_offset);
+	zexpect_false(client_ep->recovery.closing, "The client closed the connection");
+
+	ret = zsock_close(peers.client_stream);
+	zassert_ok(ret, "Failed to close the client stream (%d)", -errno);
+	ret = zsock_close(peers.server_stream);
+	zassert_ok(ret, "Failed to close the server stream (%d)", -errno);
+
+	ret = quic_connection_close(peers.server_conn);
+	zassert_ok(ret, "Failed to close the server connection (%d)", ret);
+	ret = quic_connection_close(peers.client_sock);
+	zassert_ok(ret, "Failed to close the client connection (%d)", ret);
+	ret = quic_connection_close(peers.server_sock);
+	zassert_ok(ret, "Failed to close the server socket (%d)", ret);
+}
+
+/* Open a server whose certificate an intermediate CA signed and a client
+ * that trusts the CA above that one only, and open a stream of the client,
+ * which runs the handshake. The server sends the certificate of the
+ * intermediate CA along with its own when asked to.
+ */
+static int open_stream_to_chain_server(int *server_sock, int *client_sock, const char *server,
+				       const char *client, bool send_intermediate)
+{
+	static const char * const alpn_list[] = {
+		"test-quic",
+		NULL
+	};
+	sec_tag_t server_sec_tags[] = {
+		CHAIN_SERVER_CERTIFICATE_TAG,
+	};
+	sec_tag_t client_sec_tags[] = {
+		CA_CERTIFICATE_TAG,
+	};
+	sec_tag_t intermediate = INTERMEDIATE_CERTIFICATE_TAG;
+	struct net_sockaddr_storage server_addr;
+	struct net_sockaddr_storage client_addr;
+	bool ok;
+	int ret;
+
+	ok = net_ipaddr_parse(server, strlen(server), (struct net_sockaddr *)&server_addr);
+	zassert_true(ok, "Failed to parse server address %s", server);
+	ok = net_ipaddr_parse(client, strlen(client), (struct net_sockaddr *)&client_addr);
+	zassert_true(ok, "Failed to parse client address %s", client);
+
+	prepare_quic_socket(server_sock, NULL, (const struct net_sockaddr *)&server_addr);
+	setup_quic_certs(*server_sock, server_sec_tags, ARRAY_SIZE(server_sec_tags));
+	setup_alpn(*server_sock, alpn_list, ARRAY_SIZE(alpn_list));
+
+	if (send_intermediate) {
+		ret = zsock_setsockopt(*server_sock, ZSOCK_SOL_QUIC, ZSOCK_QUIC_SO_CERT_CHAIN_ADD,
+				       &intermediate, sizeof(intermediate));
+		zassert_ok(ret, "Failed to add the intermediate certificate (%d)", -errno);
+	}
+
+	prepare_quic_socket(client_sock, (const struct net_sockaddr *)&server_addr,
+			    (const struct net_sockaddr *)&client_addr);
+	setup_quic_certs(*client_sock, client_sec_tags, ARRAY_SIZE(client_sec_tags));
+	setup_alpn(*client_sock, alpn_list, ARRAY_SIZE(alpn_list));
+
+	return quic_stream_open(*client_sock, QUIC_STREAM_CLIENT, QUIC_STREAM_BIDIRECTIONAL, 0);
+}
+
+ZTEST(net_socket_quic, test_569_server_certificate_chain_is_verified)
+{
+	int server_sock;
+	int client_sock;
+	int stream;
+	int ret;
+
+	/* The certificate of the intermediate CA comes with the one of the
+	 * server, and leads from it to the CA that the client trusts.
+	 */
+	stream = open_stream_to_chain_server(&server_sock, &client_sock, "127.0.0.1:54369",
+					     "127.0.0.1:19969", true);
+	zassert_true(stream >= 0, "Handshake with a certificate chain failed (%d)", stream);
+
+	ret = zsock_close(stream);
+	zassert_ok(ret, "Failed to close the stream (%d)", -errno);
+	ret = quic_connection_close(client_sock);
+	zassert_ok(ret, "Failed to close the client connection (%d)", ret);
+	ret = quic_connection_close(server_sock);
+	zassert_ok(ret, "Failed to close the server socket (%d)", ret);
+
+	/* Without it nothing leads there, and the handshake fails */
+	stream = open_stream_to_chain_server(&server_sock, &client_sock, "127.0.0.1:54370",
+					     "127.0.0.1:19970", false);
+	zassert_true(stream < 0, "Handshake passed without the intermediate certificate");
+
+	ret = quic_connection_close(client_sock);
+	zassert_ok(ret, "Failed to close the client connection (%d)", ret);
+	ret = quic_connection_close(server_sock);
+	zassert_ok(ret, "Failed to close the server socket (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_570_reconnect_after_a_failed_handshake)
+{
+	int bad_server;
+	int good_server;
+	int client_sock;
+	int stream;
+	int ret;
+
+	/* The handshake with a server that sends no intermediate certificate
+	 * fails. A connection opened right after it, to a server that does,
+	 * is not disturbed by what is left of the first one.
+	 */
+	stream = open_stream_to_chain_server(&bad_server, &client_sock, "127.0.0.1:54371",
+					     "127.0.0.1:19971", false);
+	zassert_true(stream < 0, "Handshake passed without the intermediate certificate");
+
+	ret = quic_connection_close(client_sock);
+	zassert_ok(ret, "Failed to close the client connection (%d)", ret);
+
+	stream = open_stream_to_chain_server(&good_server, &client_sock, "127.0.0.1:54372",
+					     "127.0.0.1:19972", true);
+	zassert_true(stream >= 0, "Handshake after a failed one failed (%d)", stream);
+
+	ret = zsock_close(stream);
+	zassert_ok(ret, "Failed to close the stream (%d)", -errno);
+	ret = quic_connection_close(client_sock);
+	zassert_ok(ret, "Failed to close the client connection (%d)", ret);
+	ret = quic_connection_close(good_server);
+	zassert_ok(ret, "Failed to close the server socket (%d)", ret);
+	ret = quic_connection_close(bad_server);
+	zassert_ok(ret, "Failed to close the server socket (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_575_failed_connection_is_over_with_its_socket_open)
+{
+	struct zsock_pollfd pfd = {
+		.events = ZSOCK_POLLIN,
+	};
+	struct test_config cfg;
+	int server_sock;
+	int client_sock;
+	int stream;
+	int ret;
+
+	stream = open_stream_to_chain_server(&server_sock, &client_sock, "127.0.0.1:54375",
+					     "127.0.0.1:19975", false);
+	zassert_true(stream < 0, "Handshake passed without the intermediate certificate");
+
+	/* The connection is over although the application has not closed its
+	 * socket: the endpoints of both ends are released, which leaves the
+	 * one of the listening socket, and the socket of the client hangs up.
+	 */
+	for (int i = 0; i < 100; i++) {
+		memset(&cfg, 0, sizeof(cfg));
+		quic_endpoint_foreach(test_endpoint_cb, &cfg);
+		if (cfg.endpoint_count == 1) {
+			break;
+		}
+
+		k_msleep(10);
+	}
+
+	zassert_equal(cfg.endpoint_count, 1, "%d endpoints after a failed handshake",
+		      cfg.endpoint_count);
+
+	pfd.fd = client_sock;
+	ret = zsock_poll(&pfd, 1, 0);
+	zassert_true(ret > 0 && (pfd.revents & ZSOCK_POLLHUP) != 0,
+		     "The failed connection did not hang up (revents 0x%x)", pfd.revents);
+
+	ret = quic_connection_close(client_sock);
+	zassert_ok(ret, "Failed to close the client connection (%d)", ret);
+	ret = quic_connection_close(server_sock);
+	zassert_ok(ret, "Failed to close the server socket (%d)", ret);
 }
 
 ZTEST_SUITE(net_socket_quic, NULL, setup, before, after, NULL);

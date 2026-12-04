@@ -58,12 +58,21 @@ Libraries / Subsystems
 * Bluetooth
 
   * Added a HID Service server (:kconfig:option:`CONFIG_BT_HIDS`), the service
-    the HID Device role of the HID over GATT Profile is built on.
+    the HID Device role of the HID over GATT Profile is built on. It tracks the
+    Protocol Mode and the Suspend state of each Host, read with
+    :c:func:`bt_hids_protocol_mode_get` and :c:func:`bt_hids_suspend_state_get`.
   * :c:func:`bt_addr_matches_irk` is now public, so a scanner can check whether a
     resolvable private address was generated from an IRK it holds.
   * PACS exposes the audio locations through :c:func:`bt_pacs_get_location` and
     reports changes to a registered :c:struct:`bt_pacs_cb`.
   * :c:func:`bt_l2cap_server_unregister` removes a registered L2CAP server.
+  * The host can request the lowest ACL frame space on connection establishment, for any
+    combination of the 1M, 2M and Coded PHYs
+    (:kconfig:option:`CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_1M`,
+    :kconfig:option:`CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_2M`,
+    :kconfig:option:`CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_CODED`), selectable per role
+    (:kconfig:option:`CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_CENTRAL`,
+    :kconfig:option:`CONFIG_BT_AUTO_FRAME_SPACE_UPDATE_PERIPHERAL`).
   * :c:member:`bt_gatt_cb.execute_write_ended` tells the application how an Execute
     Write Request ended: whether the client's prepared values were written, cancelled,
     or discarded after a write failed.
@@ -157,6 +166,9 @@ Libraries / Subsystems
   * The connection manager tracks name resolution readiness, see
     :ref:`conn_mgr_monitoring_dns`: :c:macro:`NET_EVENT_L4_DNS_READY`,
     :c:macro:`NET_EVENT_L4_DNS_LOST` and :c:func:`conn_mgr_dns_is_ready`.
+  * :c:func:`net_url_parse` splits a URL into its components without copying, with helpers
+    to copy a component or the HTTP request target into a buffer and to compare the scheme.
+    See :ref:`net_url_interface`.
   * Threads can block until the network is ready with :c:func:`conn_mgr_wait_ready`,
     instead of tracking connection manager events, see :ref:`conn_mgr_monitoring_waiting`.
     With a ``last_seen`` value, it also paces retries after a failed connection attempt.
@@ -170,6 +182,17 @@ Libraries / Subsystems
     applications that use the first result now connect over IPv6 when it is
     usable. :kconfig:option:`CONFIG_NET_SOCKETS_DNS_PREFER_IPV4` restores the
     preference of IPv4, see the :ref:`migration guide <migration_4.6>`.
+  * The DHCPv4 client supports the IPv6-Only Preferred option (:rfc:`8925`), enabled with
+    :kconfig:option:`CONFIG_NET_DHCPV4_OPTION_IPV6_ONLY_PREFERRED`. On an IPv6-mostly network
+    the client then requests no IPv4 address for the time the server gives and raises
+    :c:macro:`NET_EVENT_IPV4_DHCP_V6ONLY`. :c:func:`net_dhcpv4_set_ipv6_only_capable` selects
+    the interfaces that can run without IPv4.
+  * UDP sockets can send several datagrams with one call with the ``UDP_SEGMENT`` socket option
+    or control message, as on Linux, when the experimental
+    :kconfig:option:`CONFIG_NET_UDP_GSO` is enabled. The stack handles the call once and splits
+    it into datagrams before they are queued for the network driver. A driver that can split
+    such blocks itself declares it with :c:func:`net_if_set_gso_limits`. zperf sends several
+    datagrams per call with the ``-g`` option of ``zperf udp upload``, see :ref:`zperf`.
   * Added the :ref:`STUN <stun_interface>` library, a codec for the messages of
     :rfc:`8489` with the attributes of ICE (:rfc:`8445`): parsing, building,
     MESSAGE-INTEGRITY, FINGERPRINT and the address attributes. A device finds out
@@ -182,6 +205,7 @@ Libraries / Subsystems
     point authentication of the security profiles 1 and 2 of the OCPP 1.6 security
     whitepaper. Their ``AuthorizationKey`` configuration key is not implemented, see
     :ref:`ocpp_basic_auth`.
+  * mDNS: Reverse lookups are now answered.
 
   * Ethernet bridge
 
@@ -272,12 +296,24 @@ Libraries / Subsystems
     command was run without that argument and its remaining arguments, which usually failed
     with a wrong argument count.
 
+* zbus
+
+  * Channel operations, observer notifications, subscriber wake-ups and async listener
+    callbacks can be traced with :kconfig:option:`CONFIG_TRACING_ZBUS`, and the CTF backend
+    records them, see :ref:`zbus_tracing`.
+
 Devicetree
 **********
 
 * New ``var-uint64`` binding property type for variable-length unsigned integers of up to 64
   bits, encoded as one cell (32-bit) or two cells (64-bit, high word first) and read with a scalar
   ``DT_PROP`` macro.
+
+* Counter alarm channels can be referenced from devicetree with a ``counter-alarms`` specifier, for
+  counter nodes that set ``#counter-alarm-cells``. A consumer reads it into a
+  :c:struct:`counter_alarm_dt_spec` with :c:macro:`COUNTER_ALARM_DT_SPEC_GET` and passes it to
+  :c:func:`counter_set_channel_alarm_dt`, so that the channel assignment is made in the devicetree
+  instead of in the driver.
 
 * :dtcompatible:`gnss-nmea-generic` supports optional enable and reset GPIOs, with configurable
   reset pulse and wake-up delays.
@@ -299,6 +335,11 @@ Devicetree
   Configure the optional ``cd-gpios`` property in :dtcompatible:`espressif,esp32-sdhc-slot`.
   An optional sleep pinctrl state controls the signal pins while card power is off.
 
+* On NXP RW61x, the wakeup routes used by the PM, wireless and RD button
+  samples can be configured through ``wakeup-ctrls`` using named wakeup
+  source specifiers. Peripheral alarm, interrupt and pin configuration remain separate
+  from wakeup routing.
+
 Other notable changes
 *********************
 
@@ -307,6 +348,12 @@ Other notable changes
   * ARM Cortex-A/R: with :kconfig:option:`CONFIG_USE_SWITCH`, ISRs run in SYS mode and nested
     interrupts use the interrupt stack, which fixes return address corruption by a nested IRQ
     (:github:`122601`).
+
+* Boards
+
+  * :zephyr:board:`STM32L496G-DISCO <stm32l496g_disco>` supports the 1.54 inch 240x240 ST7789V TFT
+    display, connected over the FMC parallel interface, and its capacitive touch panel. The display
+    accepts RGB565 pixels only; other pixel formats are not supported on this interface yet.
 
 * Bluetooth
 
@@ -335,6 +382,14 @@ Other notable changes
     :kconfig:option:`CONFIG_SCHED_CPU_MASK_DEFAULT_SINGLE_CPU`. A thread's mask can be widened with
     :c:func:`k_thread_cpu_mask_enable` while it is not runnable (before it is started, or while
     it is blocked or suspended).
+
+* NXP
+
+  * RW610 and RW612 SoC clock initialization now applies SVC voltage and
+    voltage-sensor thresholds before raising the CPU clock, including PM3
+    recovery. This applies to all RW6xx boards using the default clock
+    initialization, including builds without system power management. See the
+    :ref:`migration guide <migration_4.6>` for downstream voltage configuration.
 
 ..
   Any more descriptive subsystem or driver changes. Do you really want to write

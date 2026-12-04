@@ -18,5 +18,9 @@ supported:
   - counter
   - crc
   - gpio
+  - hwinfo
+  - netif:eth
+  - ptp_clock
   - rtc
+  - wuc
 vendor: nxp

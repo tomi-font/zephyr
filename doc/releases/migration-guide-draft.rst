@@ -55,6 +55,17 @@ Kernel
 Boards
 ******
 
+* RW610 and RW612 SoCs using the default ``clock_init()`` now apply SVC
+  voltage settings on cold boot and PM3 recovery. Applications or board code
+  that configure custom BUCK levels must account for the SVC configuration
+  being reapplied during PM3 recovery. Code that overrides the weak
+  ``clock_init()`` remains responsible for voltage initialization.
+  OTP initialization, package-read or deinitialization
+  errors and values outside the power HAL's supported package or DRO range stop
+  initialization with :c:func:`k_panic`. A failed SVC lookup uses the SDK's fixed-voltage fallback;
+  the HAL does not distinguish a missing SVC record from a read timeout.
+  (:github:`124843`)
+
 * On the Nordic nRF54L and nRF71 Series SoCs, the push area that the Key Management Unit (KMU) of
   CRACEN uses to push keys is now reserved at the start of the SRAM by the ``kmu_push_area``
   devicetree node of the SoC. The ``zephyr,sram`` chosen node of the in-tree boards is now
@@ -103,6 +114,17 @@ Boards
   P0.5), and its node label changed from ``uart2`` to ``uart1``. The ``spi1`` node on SCB1
   (P2.0 to P2.2) was removed. SCB2 is now ``arduino_spi`` on the Arduino header pins D11 to D13
   (P10.0 to P10.2), disabled by default.
+
+* On :zephyr:board:`mimxrt1170_evk` (CM7), both ENET (100M) and ENET1G (1G) are now enabled by
+  default. ENET1G is network interface 1 and the default interface, so
+  ``CONFIG_NET_CONFIG_MY_IPV4_ADDR``, DHCP, :c:func:`net_if_get_default` and
+  ``net_if_get_by_index(1)`` now refer to the 1G port instead of the 100M port, which is
+  interface 2. To keep the previous behaviour, disable the ENET1G instance in an application
+  overlay, as described in :ref:`mimxrt1170_evk_single_ethernet_port`. The same section shows
+  how to use only ENET1G.
+
+  The ``nxp,enet1g.overlay`` board overlay was removed, as ENET1G no longer needs to be
+  enabled by an overlay. Builds passing it in ``EXTRA_DTC_OVERLAY_FILE`` now fail.
 
 * LiteX: The deprecated ``CONFIG_LITEX_CSR_DATA_WIDTH`` Kconfig option has been removed. Only the
   32 bit CSR data width is supported. Designs that use an 8 bit CSR data width must be rebuilt with
@@ -249,6 +271,10 @@ Boards
   connect a higher IRQ with :c:macro:`IRQ_CONNECT()` or :c:func:`irq_connect_dynamic` must set
   :kconfig:option:`CONFIG_NUM_IRQS` explicitly.
 
+* The STM32N6 non-secure address range overlay :file:`st/n6/stm32n657X0_ns.dtsi` is renamed to
+  :file:`st/n6/stm32n6_ns.dtsi`, since it only remaps peripheral and internal RAM ranges that are
+  common to the whole STM32N6 family. Out-of-tree boards including it must update their include.
+
 Device Drivers and Devicetree
 *****************************
 
@@ -261,6 +287,15 @@ Device Drivers and Devicetree
 .. ===
 ..
 .. ...
+
+* Defining a device for a devicetree node, for example with :c:macro:`DEVICE_DT_DEFINE`, now
+  fails to build when the device uses the API of a device class that the node's binding does not
+  declare with ``class:``, since the device would be missing from
+  :c:macro:`DT_FOREACH_CLASS_STATUS_OKAY`. This applies to the classes that devicetree bindings
+  declare. Out-of-tree bindings must include the base binding of the class, such as
+  :zephyr_file:`dts/bindings/sensor/sensor-device.yaml`, or declare the class themselves (see
+  :ref:`dt-bindings-class`). The check can be disabled with
+  :kconfig:option:`CONFIG_DEVICE_DT_CLASS_CHECK`.
 
 .. zephyr-keep-sorted-start re(^\w) ignorecase
 
@@ -311,6 +346,23 @@ Clock control
   ``NXP_MCG_LITE_OUT_CLK``. The ``lircdiv2`` property is no longer supported by
   :dtcompatible:`nxp,kinetis-mcg` and should be removed from existing devicetrees.
 
+* On STM32MP13, the clock controller resolves the rate of the U(S)ART, I2C and SPI kernel clocks
+  from the source in the second entry of their ``clocks`` property instead of from their gate.
+  :file:`dts/arm/st/mp13/stm32mp13.dtsi` provides this entry, set to the RCC reset selection, and
+  the peripheral drivers apply it at initialization, replacing any selection made by a
+  bootloader. Out-of-tree devicetrees that override the ``clocks`` property of these nodes must
+  keep both entries, otherwise :c:func:`clock_control_get_rate` returns ``-ENOTSUP``.
+
+  SPI1 to SPI3 now select ``pll4_p``, so they fail to initialize unless the ``pll4`` node sets
+  ``div-p``. Boards that leave ``pll4_p`` off must select another enabled source, for example:
+
+  .. code-block:: devicetree
+
+     &spi2 {
+             clocks = <&rcc STM32_CLOCK(APB1, 11)>,
+                      <&rcc STM32_SRC_PLL3_Q SPI23_SEL(1)>;
+     };
+
 Comparator
 ==========
 
@@ -342,6 +394,11 @@ Comparator
 
 Display
 =======
+
+* Boards using :dtcompatible:`ilitek,ili9881c` or :dtcompatible:`ilitek,ili9806e`
+  now need to supply the required ``init-seq-name`` property. For existing users of
+  the ili9881c, this should be set to ``"rtkapplcdms02001be"``. For the ili9806e, it
+  should be set to ``"rtkmipilcdb00000be"``.
 
 * The ``enum display_pixel_format`` type has been removed and display pixel formats are now typed
   as ``pixel_format_t``.
@@ -412,6 +469,14 @@ Flash
 * The Espressif flash encryption compatibility option ``CONFIG_ESP_FLASH_ENCRYPTION`` is now
   :kconfig:option:`CONFIG_ESP32_FLASH_ENCRYPTION`, defined by the ESP32 flash driver. The old name
   is kept as a deprecated option and will be removed in a future release.
+
+GPIO
+====
+
+* The Silicon Labs SiWx91x UULP GPIO driver now uses the Zephyr WUC API
+  directly to set GPIO as wakeup source. Applications configuring an interrupt with
+  ``GPIO_INT_WAKEUP`` must enable :kconfig:option:`CONFIG_WUC`,
+  otherwise the interrupt configuration returns ``-ENOTSUP``.
 
 I2S
 ===
@@ -515,6 +580,31 @@ Modem
   notification each, so the default of 16 uses more RAM than the 256-byte heap it replaces.
   (:github:`120425`)
 
+* Sierra Wireless HL78xx: ``HL78XX_LTE_AT_CMD_READY`` is now dispatched once per modem session
+  instead of once per power cycle: it is sent again after a restart the modem made on its own,
+  such as the restart that applies a RAT or band configuration. Applications that act on the
+  event must be ready to receive it more than once.
+
+* Sierra Wireless HL78xx: in builds without :kconfig:option:`CONFIG_HL78XX_GNSS`,
+  :c:func:`hl78xx_set_phone_functionality` now defers a request for full functionality made in
+  airplane mode on a modem session the driver has not configured: the driver runs its
+  initialization first, and the call returns 0 before the modem changes its functionality, as
+  it already did in builds with GNSS.
+
+* Sierra Wireless HL78xx: :c:func:`hl78xx_get_network_info` returns ``-ENODATA`` for
+  ``HL78XX_NETWORK_INFO_SINR`` after a modem restart or power cycle until the new session has
+  measured, instead of the value of the ended session. In the same way,
+  :c:func:`cellular_get_registration_status` reports ``CELLULAR_REGISTRATION_NOT_REGISTERED``
+  from a modem restart or power-up until the new session reports its status.
+
+* Cellular modem: the ``CONFIG_MODEM_CELLULAR_NEW_BAUDRATE``,
+  ``CONFIG_MODEM_CELLULAR_NEW_BAUDRATE_DELAY`` and ``CONFIG_MODEM_CELLULAR_RESET_POWER_ON_DELAY_MS``
+  options have been removed. The delays are now constants in the vendor configuration
+  (:c:struct:`modem_cellular_vendor_config_common`), and the target baudrate is specified per
+  instance with the ``target-baudrate`` devicetree property. Drivers can use
+  :c:macro:`MODEM_CELLULAR_COMMON_BAUDRATE_CHAT_SCRIPT` to define the standard baudrate script.
+  (:github:`122583`)
+
 OPAMP
 =====
 
@@ -603,6 +693,12 @@ Serial
   removed; the baud rate is now computed from ``clock-frequency`` and ``current-speed``.
   (:github:`114729`)
 
+* The ``CONFIG_UART_SIFIVE_PORT_0``, ``CONFIG_UART_SIFIVE_PORT_1`` and the related
+  ``CONFIG_UART_SIFIVE_PORT_*_RXCNT_IRQ`` and ``CONFIG_UART_SIFIVE_PORT_*_TXCNT_IRQ`` Kconfig
+  options have been removed. The :dtcompatible:`sifive,uart0` driver now instantiates a device for
+  every enabled devicetree node. The TX watermark interrupt fires when the TX FIFO is empty and
+  the RX watermark interrupt fires as soon as the RX FIFO holds a character. (:github:`122450`)
+
 SPI
 ===
 
@@ -612,6 +708,21 @@ SPI
   and enables the DMA subsystem itself. Configurations that relied on :kconfig:option:`CONFIG_DMA`
   alone for DMA-driven GSPI transfers must enable one of these options, as they otherwise fall
   back to polled transfers.
+
+* The Espressif SPI driver (:dtcompatible:`espressif,esp32-spi`) now sends and receives 16, 24 and
+  32-bit words with :c:macro:`SPI_TRANSFER_MSB` most significant byte first, as other SPI drivers
+  do. It used to keep them in memory byte order, so the 16-bit word ``0x1234`` went out as
+  ``0x34 0x12``. Applications that swapped the bytes of each sent or received word to compensate
+  must drop the swap, or use 8-bit words with a big-endian buffer. With DMA, such words are now
+  copied through bounce buffers and sent in chunks of
+  :kconfig:option:`CONFIG_SPI_ESP32_DMA_BUF_SIZE` bytes, while 8-bit words keep zero-copy DMA.
+  (:github:`127367`)
+
+STM32
+=====
+
+* The attribute macros ``__ccm_data_section``, ``__ccm_data_section`` and ``__ccm_data_section``
+  retained in Zephyr 4.4 for backwards compatibility have been removed. (:github:`101255`)
 
 Timers
 ======
@@ -783,6 +894,25 @@ Bluetooth Host
 * :c:func:`bt_conn_auth_cb_register` now returns ``-EEXIST`` when the callbacks structure passed is
   already the registered one. ``-EALREADY`` is still returned when another callbacks structure is
   registered. (:github:`124803`)
+
+* The deprecated ``CONFIG_BT_SIGNING`` Kconfig option has been removed, together with the data
+  signing (LE security mode 2) that it enabled. It has been deprecated since Zephyr 4.4, and the
+  Bluetooth Core Specification v6.3 no longer defines the feature. Use LE security mode 1
+  (encryption) instead.
+
+  * :c:func:`bt_gatt_write_without_response` and :c:func:`bt_gatt_write_without_response_cb` now
+    fail with ``-ENOTSUP`` when the ``sign`` parameter is ``true`` on a connection that is not
+    encrypted. On an encrypted connection the parameter has no effect, as before.
+  * The Host neither distributes nor accepts a CSRK during pairing, and ignores received Signed
+    Write Commands.
+  * Bonds stored by a build with ``CONFIG_BT_SIGNING`` enabled do not match the storage layout
+    any more. They are deleted from persistent storage when loaded, and the peers have to pair
+    again.
+  * The ``gatt signed-write`` shell command has been removed.
+
+* The deprecated ``BT_GATT_CHRC_AUTH`` macro has been removed together with data signing. Remove it
+  from characteristic declarations, since the Host no longer handles Signed Write Commands. Code
+  that decodes the properties of a peer's characteristic can test the value ``0x40`` instead.
 
 Bluetooth Mesh
 ==============
@@ -1056,6 +1186,17 @@ HostAP
   :kconfig:option:`CONFIG_MBEDTLS_X509_CRT_PARSE_C`,
   :kconfig:option:`CONFIG_MBEDTLS_CIPHERSUITE_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256` and
   :kconfig:option:`CONFIG_PSA_WANT_KEY_TYPE_RSA_PUBLIC_KEY`.
+
+Nanopb
+======
+
+* Nanopb no longer decodes callback fields placed directly inside a ``oneof`` by default: the
+  decoder clears a callback set before decoding, so it is never called. The feature is unsafe
+  with untrusted input (`GHSA-fmpg-qc28-5x4x
+  <https://github.com/nanopb/nanopb/security/advisories/GHSA-fmpg-qc28-5x4x>`_). Use the
+  ``submsg_callback``, ``no_unions`` or ``callback_function`` generator options instead.
+  Applications that only decode trusted data can restore the old behavior with
+  :kconfig:option:`CONFIG_NANOPB_UNSAFE_DECODE_ONEOF_CALLBACKS`.
 
 Architectures
 *************

@@ -188,7 +188,7 @@ manifest:
       groups:
         - hal
     - name: hal_infineon
-      revision: eae914ed1ad0b54af28191d13da9b8e98fb5cb2b
+      revision: f55301273877930c8e78fe50d878a8e7ee044c79
       path: modules/hal/infineon
       groups:
         - hal
@@ -203,7 +203,7 @@ manifest:
       groups:
         - hal
     - name: hal_nordic
-      revision: ab12c8b987bc0d4f28c14338891c1657490c24cb
+      revision: pull/399/head
       path: modules/hal/nordic
       groups:
         - hal
@@ -213,7 +213,7 @@ manifest:
       groups:
         - hal
     - name: hal_nxp
-      revision: 1a8937f3f8dfe5c68f59cc2a0c0c0fccdb096650
+      revision: f613017212dbbeefeafc2b7ea5bbaf18901fea3a
       path: modules/hal/nxp
       groups:
         - hal
@@ -325,12 +325,12 @@ manifest:
       revision: c9ffd4692de246eb911c7ba49b78a331b2c63c74
       path: modules/lib/gui/lvgl
     - name: mbedtls
-      revision: cc903e945cd1416213978f441704d4e066ca3bd7
+      revision: d050aa11d42a21906d099d4facbe771fadd14dcb
       path: modules/crypto/mbedtls
       groups:
         - crypto
     - name: mcuboot
-      revision: 4ad66c8fcea2bb80156274d25df0d239e2142d02
+      revision: 40b6c74e09550bb62efb197c9fb5a407e6299abf
       path: bootloader/mcuboot
       groups:
         - bootloader
@@ -340,7 +340,7 @@ manifest:
         - debug
       revision: 5a9d6055b62edc54566d6d0034d9daec91749b98
     - name: nanopb
-      revision: 0f6d088e777a33dd7b54297f137ef10d745c5da8
+      revision: 2de40e37c89e5bef88f92639e309860f0239ac26
       path: modules/lib/nanopb
     - name: net-tools
       revision: b3eae79a7546b369b3b8475323b6653c14c89ba8
@@ -403,7 +403,7 @@ manifest:
       groups:
         - tee
     - name: trusted-firmware-m
-      revision: 77197b04c866083ed67365c27f5defa94966c7ef
+      revision: 2b86c786386b32328e262212e7d817582f82510e
       path: modules/tee/tf-m/trusted-firmware-m
       groups:
         - tee
@@ -411,7 +411,7 @@ manifest:
       revision: dc0ab6345450668de3f9597320a48c5a2d409bb6
       path: modules/lib/uoscore-uedhoc
     - name: zcbor
-      revision: 9164bd18dcd88ff9d9ef98279501fc1093571017
+      revision: ba7a3b7139e6a3d24513384b58fe8bfd6894f2a8
       path: modules/lib/zcbor
     - name: zephyr-xenlib
       revision: 8b13d0b709314b7de6cb5877c286d52e71095cc8

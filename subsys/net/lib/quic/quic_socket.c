@@ -72,7 +72,7 @@ static int quic_connection_init(struct quic_context *ctx,
 		/* Always allocate a dedicated client endpoint per connection
 		 * context. Orphans from prior failed opens were dropped above.
 		 */
-		ep = alloc_endpoint(ctx, remote_addr, local_addr);
+		ep = alloc_endpoint(ctx, remote_addr, local_addr, SLAB_ALLOC_TIMEOUT);
 		if (ep == NULL) {
 			k_mutex_unlock(&endpoints_lock);
 			k_mutex_unlock(&contexts_lock);
@@ -930,6 +930,11 @@ static int quic_stream_poll_prepare(struct quic_stream *stream,
 		(*pev)->state = K_POLL_STATE_NOT_READY;
 		(*pev)++;
 
+		/* A send on a stream that was reset fails at once */
+		if (stream->tx_reset) {
+			ret = -EALREADY;
+		}
+
 		NET_DBG("[%p] POLLOUT prepare: tx_free=%zu, can_send=%d",
 			stream, sizeof(stream->tx_buf.data) - stream->tx_buf.len,
 			quic_stream_can_send(stream));
@@ -974,9 +979,10 @@ static int quic_stream_poll_update(struct quic_stream *stream,
 
 		/* Only report POLLOUT if we can actually send data.
 		 * The signal being raised just means space became available at some
-		 * point, but we need to verify current state.
+		 * point, but we need to verify current state. A stream that was
+		 * reset is reported too, as a send on it does not block: it fails.
 		 */
-		if (can_send) {
+		if (can_send || stream->tx_reset) {
 			pfd->revents |= ZSOCK_POLLOUT;
 		}
 		(*pev)++;
@@ -1495,6 +1501,16 @@ static ssize_t quic_stream_send(struct quic_stream *stream, const uint8_t *buf,
 		return -ENOTCONN;
 	}
 
+	/* A unidirectional stream of the peer has no sending part on our
+	 * side, and the peer would take any STREAM frame on it as a
+	 * connection error (RFC 9000 ch. 19.8).
+	 */
+	if (quic_stream_id_is_receive_only(ep, stream->id)) {
+		NET_DBG("[ST:%p/%d] Stream %" PRIu64 " is receive-only", stream,
+			quic_get_by_stream(stream), stream->id);
+		return -EPIPE;
+	}
+
 	/* Check if the stream is in a state that allows sending */
 	state = quic_stream_get_state(stream);
 	if (state == STATE_RESET_SENT || state == STATE_DATA_READ) {
@@ -1743,6 +1759,16 @@ static int quic_stream_recv(struct quic_stream *stream, uint8_t *buf,
 	}
 
 	k_mutex_lock(&stream->cond.data_available, K_FOREVER);
+
+	/* A unidirectional stream of our own has no receiving part, so
+	 * nothing ever arrives on it. Report the end of the stream at once,
+	 * as for a receiving part that is shut down, instead of waiting until
+	 * the connection is closed.
+	 */
+	if (stream->ep != NULL && quic_stream_id_is_send_only(stream->ep, stream->id)) {
+		ret = 0;
+		goto out;
+	}
 
 	/* Wait for data if buffer is empty */
 	while (rx->head == rx->tail && !rx->fin_received) {
@@ -2392,8 +2418,10 @@ static int quic_stream_close_vmeth(void *obj)
 	 *   - No endpoint (connection already gone)
 	 *   - Stream was reset (RESET_STREAM already sent/received)
 	 *   - FIN was already sent (DATA_SENT or DATA_RECVD)
+	 *   - The stream is receive-only, a unidirectional stream of the peer
 	 */
-	if (ep != NULL && ep->crypto.application.initialized) {
+	if (ep != NULL && ep->crypto.application.initialized &&
+	    !quic_stream_id_is_receive_only(ep, stream->id)) {
 		state = quic_stream_get_state(stream);
 
 		if (state != STATE_RESET_SENT &&
@@ -2452,8 +2480,12 @@ static int quic_stream_shutdown_vmeth(void *obj, int how)
 	/*
 	 * SHUT_WR (or SHUT_RDWR): send a STREAM+FIN to close our sending half.
 	 * RFC 9000 ch. 2.4.
+	 *
+	 * A receive-only stream has no sending half to close, and the peer
+	 * would take a FIN on it as a connection error (ch. 19.8).
 	 */
-	if (how == ZSOCK_SHUT_WR || how == ZSOCK_SHUT_RDWR) {
+	if ((how == ZSOCK_SHUT_WR || how == ZSOCK_SHUT_RDWR) &&
+	    !quic_stream_id_is_receive_only(ep, stream->id)) {
 		int state;
 
 		state = quic_stream_get_state(stream);
@@ -2499,8 +2531,12 @@ static int quic_stream_shutdown_vmeth(void *obj, int how)
 	 *
 	 * Skip if the peer already sent FIN (stream is in SIZE_KNOWN or later),
 	 * all data has already arrived so there is nothing left to stop.
+	 *
+	 * A send-only stream has no receiving half, and the peer would take a
+	 * STOP_SENDING on it as a connection error (ch. 19.5).
 	 */
-	if (how == ZSOCK_SHUT_RD || how == ZSOCK_SHUT_RDWR) {
+	if ((how == ZSOCK_SHUT_RD || how == ZSOCK_SHUT_RDWR) &&
+	    !quic_stream_id_is_send_only(ep, stream->id)) {
 		int state;
 
 		state = quic_stream_get_state(stream);
@@ -2759,6 +2795,11 @@ have_endpoint:
 
 			quic_endpoint_init_handshake_timeout(ep,
 							     QUIC_DEFAULT_HANDSHAKE_TIMEOUT_MS);
+
+			/* The handshake timeout counts from here, so the
+			 * checker has to run from here on too
+			 */
+			quic_start_idle_timeout_checker();
 
 			/* Derive Initial secrets from the server's connection ID */
 			if (!quic_conn_init_setup(ep, ep->peer_cid, ep->peer_cid_len)) {
